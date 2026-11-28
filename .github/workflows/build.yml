@@ -115,9 +115,9 @@ jobs:
 
                 private fun pointPath(x: Int, y: Int): Path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
 
-                fun tap(x: Int, y: Int) {
+                fun tap(x: Int, y: Int, durMs: Long = 60) {
                     val g = GestureDescription.Builder()
-                        .addStroke(GestureDescription.StrokeDescription(pointPath(x, y), 0, 60))
+                        .addStroke(GestureDescription.StrokeDescription(pointPath(x, y), 0, maxOf(60L, durMs)))
                         .build()
                     dispatchGesture(g, null, null)
                 }
@@ -167,6 +167,7 @@ jobs:
             cat > app/src/main/java/com/example/wcbot/BotService.kt <<'WCEOF'
             package com.example.wcbot
 
+            import android.animation.ValueAnimator
             import android.app.Notification
             import android.app.NotificationChannel
             import android.app.NotificationManager
@@ -174,6 +175,10 @@ jobs:
             import android.content.Intent
             import android.content.pm.ServiceInfo
             import android.graphics.Bitmap
+            import android.graphics.Canvas
+            import android.graphics.ColorMatrix
+            import android.graphics.ColorMatrixColorFilter
+            import android.graphics.Paint
             import android.graphics.PixelFormat
             import android.graphics.Typeface
             import android.graphics.drawable.GradientDrawable
@@ -202,6 +207,7 @@ jobs:
             import com.google.mlkit.vision.text.TextRecognizer
             import com.google.mlkit.vision.text.latin.TextRecognizerOptions
             import org.json.JSONArray
+            import java.util.Random
             import kotlin.math.abs
             import kotlin.math.cos
             import kotlin.math.sin
@@ -230,18 +236,37 @@ jobs:
                 private var panelOv: View? = null
                 private var statusTv: TextView? = null
                 private var wm: WindowManager? = null
+                private var pulse: ValueAnimator? = null
+                private var strokeBase = DIM
                 @Volatile private var running = false
                 @Volatile private var holding = false
+                @Volatile private var huntHold = false
                 @Volatile private var gen = 0
+                @Volatile private var lastRef = 0L
                 private var loopThread: Thread? = null
+                private var huntThread: Thread? = null
+                private var huntAngle = 0
+                private var huntSince = 0L
+                private var prevSig: IntArray? = null
+                private var stuckCount = 0
                 private var w = 0
                 private var h = 0
                 private var recognizer: TextRecognizer? = null
                 private var lastRaw = ""
+                private var slashSeen = false
                 private var meMax = 0L
+                private val refHist = ArrayList<Long>()
+                private val lastRun = HashMap<Int, Long>()
+                private val rnd = Random()
 
                 /** Nombre de vie lu à l'écran : vie actuelle, et vie max si le jeu affiche "actuelle/max". */
                 private class Hp(val cur: Long, val max: Long?)
+
+                /** Une commande : suite d'appuis enregistrés. mode 0 = manuelle, 1 = répétée. */
+                private class Macro(
+                    val idx: Int, val name: String, val pts: List<FloatArray>, val mode: Int,
+                    val sec: Int, val delay: Int, val press: Int, val rep: Int, val enabled: Boolean
+                )
 
                 /** ScrollView qui ne dépasse pas une hauteur maximale. */
                 private class MaxScroll(ctx: android.content.Context, val maxH: Int) : ScrollView(ctx) {
@@ -251,6 +276,9 @@ jobs:
                 }
 
                 override fun onBind(intent: Intent?): IBinder? = null
+
+                private fun hintsOn(): Boolean = Store.app(this).getInt("hints", 1) == 1
+                private fun animOn(): Boolean = Store.app(this).getInt("anim", 1) == 1
 
                 override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                     if (intent?.action == "STOP") { stopSelf(); return START_NOT_STICKY }
@@ -277,7 +305,7 @@ jobs:
                     val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                     nm.createNotificationChannel(NotificationChannel("bot", "Bot", NotificationManager.IMPORTANCE_LOW))
                     val n = Notification.Builder(this, "bot")
-                        .setContentTitle("WCB//NEXUS")
+                        .setContentTitle("WCB")
                         .setSmallIcon(android.R.drawable.ic_media_play)
                         .build()
                     if (Build.VERSION.SDK_INT >= 29) {
@@ -319,9 +347,25 @@ jobs:
                     return c.contains(p + "1FX") && c.contains(p + "2FX")
                 }
 
-                private fun digitsOf(t: String): Long? {
-                    val d = t.filter { it.isDigit() }
-                    return if (d.isEmpty() || d.length > 12) null else d.toLong()
+                /** Niveaux de gris + contraste, pour que les chiffres soient plus nets avant la lecture. */
+                private fun enhance(src: Bitmap): Bitmap {
+                    val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+                    val cm = ColorMatrix()
+                    cm.setSaturation(0f)
+                    val k = 1.8f
+                    val cont = ColorMatrix(
+                        floatArrayOf(
+                            k, 0f, 0f, 0f, -102f,
+                            0f, k, 0f, 0f, -102f,
+                            0f, 0f, k, 0f, -102f,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                    cm.postConcat(cont)
+                    val paint = Paint()
+                    paint.colorFilter = ColorMatrixColorFilter(cm)
+                    Canvas(out).drawBitmap(src, 0f, 0f, paint)
+                    return out
                 }
 
                 /** Lit le nombre dans la zone réglée (p = "hp" pour la cible, "me" pour moi). Sans internet. */
@@ -338,19 +382,52 @@ jobs:
                             val k = minOf(4, (64 + crop.height - 1) / crop.height)
                             crop = Bitmap.createScaledBitmap(crop, crop.width * k, crop.height * k, true)
                         }
+                        crop = enhance(crop)
                         val rec = recognizer ?: return null
                         val text = Tasks.await(rec.process(InputImage.fromBitmap(crop, 0))).text
                         if (p == "hp") lastRaw = text.replace("\n", " ").trim()
-                        val line = text.lines().firstOrNull { l -> l.any { it.isDigit() || it == 'O' || it == 'o' || it == 'l' || it == 'I' } }
-                            ?: return null
-                        val fixed = line.replace('O', '0').replace('o', '0').replace('l', '1').replace('I', '1')
-                        val parts = fixed.split('/')
-                        val cur = digitsOf(parts[0]) ?: return null
-                        val max = if (parts.size > 1) digitsOf(parts[1]) else null
-                        return Hp(cur, max)
+                        if (text.contains('/')) slashSeen = true
+                        return parseHp(text)
                     } catch (e: Exception) {
                         return null
                     }
+                }
+
+                /**
+                 * Comprend "5000/5000", "5000 / 5000", "5000", et aussi les lectures où la barre oblique est perdue
+                 * ("50005000") : un nombre plus grand que le maximum est rejeté, pour ne pas prendre un PNJ pour un boss.
+                 */
+                private fun parseHp(text: String): Hp? {
+                    val line = text.lines().firstOrNull { l -> l.any { it.isDigit() } } ?: return null
+                    val sb = StringBuilder()
+                    for (i in line.indices) {
+                        val ch = line[i]
+                        val near = (i > 0 && line[i - 1].isDigit()) || (i < line.length - 1 && line[i + 1].isDigit())
+                        sb.append(if ((ch == 'O' || ch == 'o') && near) '0' else ch)
+                    }
+                    val tokens = Regex("[0-9]+").findAll(sb.toString()).map { it.value }.toList()
+                    if (tokens.isEmpty()) return null
+                    var cur: Long? = null
+                    var max: Long? = null
+                    if (tokens.size >= 2) {
+                        cur = tokens[0].toLongOrNull()
+                        max = tokens[1].toLongOrNull()
+                    } else {
+                        val d = tokens[0]
+                        val n = d.length
+                        if (slashSeen && n >= 4 && n % 2 == 0 && d.substring(0, n / 2) == d.substring(n / 2)) {
+                            cur = d.substring(0, n / 2).toLongOrNull()
+                            max = cur
+                        } else if (slashSeen && n >= 5 && n % 2 == 1 && d.substring(0, n / 2) == d.substring(n / 2 + 1)) {
+                            cur = d.substring(0, n / 2).toLongOrNull()
+                            max = cur
+                        } else {
+                            cur = d.toLongOrNull()
+                        }
+                    }
+                    if (cur == null || cur > 999_999_999_999L) return null
+                    if (max != null && (cur > max || max > 999_999_999_999L)) return null
+                    return Hp(cur, max)
                 }
 
                 /** Ma vie en % : avec "actuelle/max" si le jeu l'affiche, sinon par rapport au plus grand nombre déjà vu. */
@@ -365,21 +442,104 @@ jobs:
                     return minOf(100L, hp.cur * 100L / max).toInt()
                 }
 
-                // ------------------------------------------------------------ bouton flottant + console
+                // ------------------------------------------------------------ commandes (suites d'appuis)
+                private fun loadMacros(): List<Macro> {
+                    val out = ArrayList<Macro>()
+                    try {
+                        val arr = JSONArray(Store.cfg(this).getString("macros", "[]"))
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            val pa = o.optJSONArray("p") ?: JSONArray()
+                            val pts = ArrayList<FloatArray>()
+                            for (j in 0 until pa.length()) {
+                                val q = pa.getJSONArray(j)
+                                pts.add(floatArrayOf(q.getDouble(0).toFloat(), q.getDouble(1).toFloat()))
+                            }
+                            out.add(
+                                Macro(
+                                    i, o.optString("n", "Cmd"), pts, o.optInt("m", 0), maxOf(1, o.optInt("s", 30)),
+                                    o.optInt("d", 800), o.optInt("h", 60), o.optInt("r", 1).coerceIn(1, 30), o.optInt("e", 1) == 1
+                                )
+                            )
+                        }
+                    } catch (e: Exception) {}
+                    return out
+                }
+
+                private fun setMacroField(idx: Int, key: String, v: Int) {
+                    try {
+                        val cfg = Store.cfg(this)
+                        val arr = JSONArray(cfg.getString("macros", "[]"))
+                        arr.getJSONObject(idx).put(key, v)
+                        cfg.edit().putString("macros", arr.toString()).apply()
+                    } catch (e: Exception) {}
+                }
+
+                private fun runMacro(m: Macro, g: Int, force: Boolean) {
+                    val acc = BotAccessibility.instance ?: return
+                    if (m.pts.isEmpty()) return
+                    setLabel("■ " + L.t("o_cmd_run") + " " + m.name)
+                    val press = maxOf(60, m.press).toLong()
+                    for (r in 0 until m.rep) {
+                        for (p in m.pts) {
+                            if (!force && !active(g)) return
+                            acc.tap((p[0] * w / 100f).toInt(), (p[1] * h / 100f).toInt(), press)
+                            Thread.sleep(press + m.delay)
+                        }
+                    }
+                }
+
+                /** Lance les commandes répétées dont l'intervalle est écoulé. */
+                private fun runRepeating(g: Int) {
+                    val now = System.currentTimeMillis()
+                    for (m in loadMacros()) {
+                        if (m.mode != 1 || !m.enabled || m.pts.isEmpty()) continue
+                        val last = lastRun[m.idx]
+                        if (last == null) { lastRun[m.idx] = now; continue }
+                        if (now - last >= m.sec * 1000L) {
+                            lastRun[m.idx] = now
+                            runMacro(m, g, false)
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------------ bouton flottant + menu
+                private fun applyStroke(alpha: Int) {
+                    mainBg?.setStroke(3, Fx.withAlpha(strokeBase, alpha))
+                }
+
+                private fun startPulse() {
+                    stopPulse()
+                    if (!animOn()) return
+                    val a = ValueAnimator.ofInt(110, 255)
+                    a.duration = 900
+                    a.repeatMode = ValueAnimator.REVERSE
+                    a.repeatCount = ValueAnimator.INFINITE
+                    a.addUpdateListener { applyStroke(it.animatedValue as Int) }
+                    pulse = a
+                    a.start()
+                }
+
+                private fun stopPulse() {
+                    pulse?.cancel()
+                    pulse = null
+                    applyStroke(255)
+                }
+
                 private fun setLabel(t: String) {
                     overlay?.post {
                         if (running) {
                             overlay?.text = t
                             statusTv?.text = t
-                            val hot = t.contains("BOSS") || t.contains("MID") || t.contains("LOOT")
-                            mainBg?.setStroke(3, if (hot) AMBER else GREEN)
+                            val hot = t.contains("BOSS") || t.contains("MID") || t.contains("COMMAND")
+                            strokeBase = if (hot) AMBER else GREEN
+                            if (pulse == null) applyStroke(255)
                         }
                     }
                 }
 
                 private fun pill(color: Int, fill: Int): GradientDrawable {
-                    val d = GradientDrawable()
-                    d.setColor(fill)
+                    val d = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Fx.withAlpha(color, 70), fill))
                     d.setStroke(3, color)
                     d.cornerRadius = 14f
                     return d
@@ -395,7 +555,7 @@ jobs:
                     b.minHeight = 0
                     b.setPadding(24, 10, 24, 10)
                     b.setTextColor(GREEN)
-                    b.background = pill(GREEN, 0xCC050A05.toInt())
+                    b.background = pill(GREEN, 0xEE050A05.toInt())
                     return b
                 }
 
@@ -462,7 +622,24 @@ jobs:
                     return b
                 }
 
+                /** "Cette cible = BOSS / PNJ" : règle le seuil à partir de la dernière cible lue. */
+                private fun learn(boss: Boolean) {
+                    val ref = lastRef
+                    if (ref <= 0L) {
+                        statusTv?.text = L.t("o_nothing")
+                        return
+                    }
+                    val cfg = Store.cfg(this)
+                    val cur = cfg.getInt("hpBoss", 10000).toLong()
+                    val v = if (boss) minOf(cur, ref) else maxOf(cur, ref + 1)
+                    cfg.edit().putInt("hpBoss", v.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()).apply()
+                    rebuildPanel()
+                    statusTv?.text = L.t("o_set") + " " + v
+                }
+
                 private fun buildPanel(): View {
+                    val yes = L.t("o_yes")
+                    val no = L.t("o_no")
                     val p = LinearLayout(this)
                     p.orientation = LinearLayout.VERTICAL
                     p.setPadding(24, 18, 24, 18)
@@ -471,9 +648,8 @@ jobs:
                     st.textSize = 11f
                     statusTv = st
                     p.addView(st, topMargin(4))
-                    p.addView(panelLabel(L.t("o_hint"), DIM), topMargin(2))
+                    if (hintsOn()) p.addView(panelLabel(L.t("o_hint"), 0xFF4E7A5B.toInt()), topMargin(2))
 
-                    // langue
                     val langRow = LinearLayout(this)
                     langRow.orientation = LinearLayout.HORIZONTAL
                     for (code in listOf("fr", "en")) {
@@ -486,38 +662,85 @@ jobs:
                     }
                     p.addView(langRow, topMargin(10))
 
-                    p.addView(panelLabel(L.t("o_threat"), CYAN), topMargin(16))
-                    p.addView(stepper(L.t("o_hp"), "hpBoss", 10000, 5000, 1000, 1000000, false), topMargin(6))
-                    p.addView(stepper(L.t("o_big"), "hpBig", 100000, 10000, 1000, 10000000, false), topMargin(6))
+                    // chasse
+                    p.addView(panelLabel(L.t("o_hunt"), CYAN), topMargin(16))
+                    p.addView(toggleRow(L.t("o_huntT"), "hunt", yes, no, 0), topMargin(6))
+                    p.addView(stepper(L.t("o_stuck"), "huntStuck", 4, 1, 1, 20, false), topMargin(6))
+                    p.addView(stepper(L.t("o_turn"), "huntTurn", 12, 2, 0, 120, false), topMargin(6))
+
+                    // cibles : boss ou PNJ
+                    p.addView(panelLabel(L.t("o_target"), CYAN), topMargin(16))
+                    val tm = smallButton("")
+                    fun refreshMode() { tm.text = L.t("o_tmode") + " : " + L.t("to" + Store.cfg(this).getInt("tmode", 0)) }
+                    refreshMode()
+                    tm.setOnClickListener {
+                        val c = Store.cfg(this)
+                        c.edit().putInt("tmode", (c.getInt("tmode", 0) + 1) % 3).apply()
+                        refreshMode()
+                    }
+                    p.addView(tm, topMargin(6))
+                    p.addView(stepper(L.t("o_hp"), "hpBoss", 10000, 1000, 1, 100000000, false), topMargin(6))
+                    p.addView(stepper(L.t("o_big"), "hpBig", 100000, 10000, 1000, 1000000000, false), topMargin(6))
+                    val asBoss = smallButton(L.t("o_asboss"))
+                    asBoss.setOnClickListener { learn(true) }
+                    p.addView(asBoss, topMargin(8))
+                    val asNpc = smallButton(L.t("o_asnpc"))
+                    asNpc.setOnClickListener { learn(false) }
+                    p.addView(asNpc, topMargin(6))
+
+                    // combat de boss
+                    p.addView(panelLabel(L.t("o_boss"), CYAN), topMargin(16))
                     p.addView(stepper(L.t("o_dir"), "dir", 0, 15, 0, 345, true), topMargin(6))
                     p.addView(stepper(L.t("o_radius"), "radius", 90, 10, 20, 300, false), topMargin(6))
-                    p.addView(toggleRow(L.t("o_atk"), "atkBoss", L.t("o_yes"), L.t("o_no"), 0), topMargin(8))
+                    p.addView(toggleRow(L.t("o_atk"), "atkBoss", yes, no, 0), topMargin(8))
                     p.addView(toggleRow(L.t("o_joy"), "fixed", L.t("o_fixed"), L.t("o_free"), 1), topMargin(6))
 
+                    // survie
                     p.addView(panelLabel(L.t("o_vitals"), CYAN), topMargin(16))
-                    p.addView(toggleRow(L.t("o_surv"), "surv", L.t("o_yes"), L.t("o_no"), 0), topMargin(6))
+                    p.addView(toggleRow(L.t("o_surv"), "surv", yes, no, 0), topMargin(6))
                     p.addView(stepper(L.t("o_low"), "selfLow", 40, 5, 5, 95, false), topMargin(6))
                     p.addView(stepper(L.t("o_resume"), "selfResume", 70, 5, 10, 100, false), topMargin(6))
                     p.addView(stepper(L.t("o_flee"), "dirFlee", 180, 15, 0, 345, true), topMargin(6))
 
-                    p.addView(panelLabel(L.t("o_loot"), CYAN), topMargin(16))
-                    p.addView(toggleRow(L.t("o_lootT"), "loot", L.t("o_yes"), L.t("o_no"), 0), topMargin(6))
-                    val run = smallButton(L.t("o_run"))
-                    run.setOnClickListener {
-                        val g = gen
-                        Thread { try { runLoot(g, true) } catch (e: Exception) {} }.start()
+                    // commandes
+                    p.addView(panelLabel(L.t("o_cmds"), CYAN), topMargin(16))
+                    val ms = loadMacros()
+                    if (ms.isEmpty()) p.addView(panelLabel(L.t("o_nocmd"), DIM), topMargin(6))
+                    for (m in ms) {
+                        val row = LinearLayout(this)
+                        row.orientation = LinearLayout.HORIZONTAL
+                        val main = smallButton("")
+                        if (m.mode == 1) {
+                            var on = m.enabled
+                            fun refresh() { main.text = m.name + " : " + (if (on) yes else no) }
+                            refresh()
+                            main.setOnClickListener {
+                                on = !on
+                                setMacroField(m.idx, "e", if (on) 1 else 0)
+                                refresh()
+                            }
+                            row.addView(main)
+                            val go = smallButton("▶")
+                            go.setOnClickListener { Thread { try { runMacro(m, gen, true) } catch (e: Exception) {} }.start() }
+                            val l = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                            l.leftMargin = 8
+                            row.addView(go, l)
+                        } else {
+                            main.text = "▸ " + m.name
+                            main.setOnClickListener { Thread { try { runMacro(m, gen, true) } catch (e: Exception) {} }.start() }
+                            row.addView(main)
+                        }
+                        p.addView(row, topMargin(6))
                     }
-                    p.addView(run, topMargin(8))
 
                     val q = smallButton(L.t("o_quit"))
                     q.setTextColor(RED)
-                    q.background = pill(RED, 0xCC050A05.toInt())
+                    q.background = pill(RED, 0xEE050A05.toInt())
                     q.setOnClickListener { stopSelf() }
                     p.addView(q, topMargin(16))
 
                     val sv = MaxScroll(this, (h * 0.6).toInt())
-                    val bg = GradientDrawable()
-                    bg.setColor(0xEE050A05.toInt())
+                    val bg = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xF0102A16.toInt(), 0xF0050A05.toInt()))
                     bg.setStroke(3, GREEN)
                     bg.cornerRadius = 16f
                     sv.background = bg
@@ -535,6 +758,22 @@ jobs:
                     np.visibility = if (wasVisible) View.VISIBLE else View.GONE
                     box.addView(np, topMargin(10))
                     panelOv = np
+                }
+
+                private fun togglePanel() {
+                    val pn = panelOv
+                    if (pn != null && pn.visibility == View.VISIBLE) {
+                        pn.visibility = View.GONE
+                    } else {
+                        rebuildPanel()
+                        val np = panelOv ?: return
+                        np.visibility = View.VISIBLE
+                        if (animOn()) {
+                            np.alpha = 0f
+                            np.scaleY = 0.92f
+                            np.animate().alpha(1f).scaleY(1f).setDuration(180).start()
+                        }
+                    }
                 }
 
                 /** Rend une vue déplaçable au doigt : appui court = onTap, appui long immobile = onLong. */
@@ -596,7 +835,7 @@ jobs:
                     val row = LinearLayout(this)
                     row.orientation = LinearLayout.HORIZONTAL
                     val b = smallButton("▶")
-                    val bg = pill(DIM, 0xCC050A05.toInt())
+                    val bg = pill(DIM, 0xEE050A05.toInt())
                     b.background = bg
                     mainBg = bg
                     val menu = smallButton("≡")
@@ -623,10 +862,7 @@ jobs:
                     lp.y = cfg.getInt("ovY", 20)
                     lpOv = lp
                     drag(b, { toggle() }, { stopSelf() })
-                    drag(menu, {
-                        val pn = panelOv
-                        if (pn != null) pn.visibility = if (pn.visibility == View.GONE) View.VISIBLE else View.GONE
-                    }, {})
+                    drag(menu, { togglePanel() }, {})
                     wm!!.addView(box, lp)
                     overlay = b
                 }
@@ -636,12 +872,16 @@ jobs:
                         running = false
                         gen++
                         overlay?.text = "▶"
-                        mainBg?.setStroke(3, DIM)
+                        stopPulse()
+                        strokeBase = DIM
+                        applyStroke(255)
                     } else {
                         gen++
                         val g = gen
                         running = true
                         overlay?.text = "■"
+                        strokeBase = GREEN
+                        startPulse()
                         val t = Thread { try { loop(g) } catch (e: Exception) {} }
                         loopThread = t
                         t.start()
@@ -654,44 +894,72 @@ jobs:
                 private fun px(key: String, def: Float, total: Int): Int = (Store.cfg(this).getFloat(key, def) * total / 100f).toInt()
 
                 private fun loop(g: Int) {
-                    val cfg = Store.cfg(this)
-                    val btnX = px("btnFX", 90f, w)
-                    val btnY = px("btnFY", 70f, h)
                     var lastPet = 0L
                     var noImage = 0
                     meMax = 0L
-                    while (active(g)) {
-                        val bmp = grab()
-                        if (bmp == null) {
-                            noImage++
-                            if (noImage == 10) setLabel("■ " + L.t("o_noimg"))
-                            Thread.sleep(200)
-                            continue
-                        }
-                        noImage = 0
-                        val hp = readZone(bmp, "hp")
-                        if (hp == null) {
-                            setLabel("■ " + L.t("o_nonum") + " (" + lastRaw.take(14) + ")")
-                            Thread.sleep(300)
-                            continue
-                        }
-                        val bossMin = cfg.getInt("hpBoss", 10000).toLong()
-                        val big = cfg.getInt("hpBig", 100000).toLong()
-                        val surv = cfg.getInt("surv", 0) == 1 && hasZone("me")
-                        val ref = hp.max ?: hp.cur
-                        val kind = if (ref < bossMin) L.t("o_npc") else if (surv && ref < big) "MID" else "BOSS"
-                        val acc = if (BotAccessibility.instance == null) " | " + L.t("o_accoff") else ""
-                        setLabel("■ " + L.t("o_life") + " " + hp.cur + (if (hp.max != null) "/" + hp.max else "") + " → " + kind + acc)
-                        if (hp.cur > 0) {
-                            if (ref < bossMin) {
+                    refHist.clear()
+                    try {
+                        while (active(g)) {
+                            val cfg = Store.cfg(this)
+                            val btnX = px("btnFX", 90f, w)
+                            val btnY = px("btnFY", 70f, h)
+                            val bmp = grab()
+                            if (bmp == null) {
+                                noImage++
+                                if (noImage == 10) setLabel("■ " + L.t("o_noimg"))
+                                Thread.sleep(200)
+                                continue
+                            }
+                            noImage = 0
+                            val hp = readZone(bmp, "hp")
+                            if (hp == null || hp.cur <= 0) {
+                                // pas de cible : on avance (chasse) et on lance les commandes répétées
+                                refHist.clear()
+                                lastRef = 0L
+                                runRepeating(g)
+                                if (cfg.getInt("hunt", 0) == 1) {
+                                    huntStep(g, bmp)
+                                } else {
+                                    stopHunt()
+                                    setLabel("■ " + L.t("o_nonum") + " (" + lastRaw.take(14) + ")")
+                                }
+                                Thread.sleep(300)
+                                continue
+                            }
+
+                            // une cible est visible : on arrête de marcher
+                            stopHunt()
+                            val ref = hp.max ?: hp.cur
+                            lastRef = ref
+                            refHist.add(ref)
+                            while (refHist.size > 3) refHist.removeAt(0)
+                            val sorted = refHist.sorted()
+                            val stable = sorted[(sorted.size - 1) / 2]
+                            val bossMin = cfg.getInt("hpBoss", 10000).toLong()
+                            val big = cfg.getInt("hpBig", 100000).toLong()
+                            val tmode = cfg.getInt("tmode", 0)
+                            val surv = cfg.getInt("surv", 0) == 1 && hasZone("me")
+                            // une seule lecture ne suffit pas à déclarer un boss : on prend la valeur la plus basse des dernières lectures
+                            val isBoss = when (tmode) {
+                                1 -> false
+                                2 -> true
+                                else -> refHist.size >= 2 && stable >= bossMin
+                            }
+                            val mid = isBoss && surv && stable < big
+                            val kind = if (!isBoss) L.t("o_npc") else if (mid) "MID" else "BOSS"
+                            val acc = if (BotAccessibility.instance == null) " | " + L.t("o_accoff") else ""
+                            setLabel("■ " + L.t("o_life") + " " + hp.cur + (if (hp.max != null) "/" + hp.max else "") + " → " + kind + acc)
+
+                            if (!isBoss) {
                                 if (System.currentTimeMillis() - lastPet > 2000) {
                                     BotAccessibility.instance?.tap(btnX, btnY)
                                     lastPet = System.currentTimeMillis()
                                 }
-                            } else if (surv && ref < big) {
-                                if (fightSmall(g)) runLoot(g, false)
+                                runRepeating(g)
+                            } else if (mid) {
+                                fightSmall(g)
                             } else {
-                                val killed = circleBoss(g) {
+                                circleBoss(g) {
                                     val b2 = grab()
                                     if (b2 == null) {
                                         UNKNOWN
@@ -701,15 +969,93 @@ jobs:
                                         if (h2 == null) MISSING else if (h2.cur <= 0) DEAD else ALIVE
                                     }
                                 }
-                                if (killed) runLoot(g, false)
+                                refHist.clear()
                             }
+                            Thread.sleep(300)
                         }
-                        Thread.sleep(300)
+                    } finally {
+                        stopHunt()
                     }
                 }
 
+                // ------------------------------------------------------------ chasse automatique
+                private fun signature(bmp: Bitmap): IntArray {
+                    val s = Bitmap.createScaledBitmap(bmp, 48, 27, true)
+                    val px = IntArray(48 * 27)
+                    s.getPixels(px, 0, 48, 0, 0, 48, 27)
+                    return IntArray(px.size) {
+                        val c = px[it]
+                        (((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10
+                    }
+                }
+
+                private fun diff(a: IntArray, b: IntArray): Double {
+                    var s = 0L
+                    for (i in a.indices) s += abs(a[i] - b[i])
+                    return s.toDouble() / a.size
+                }
+
+                private fun startHunt(g: Int, angle: Int) {
+                    val cfg = Store.cfg(this)
+                    val jx = px("joyFX", 15f, w)
+                    val jy = px("joyFY", 70f, h)
+                    val r = cfg.getInt("radius", 90)
+                    val rad = Math.toRadians(angle.toDouble())
+                    val tx = jx + (r * cos(rad)).toInt()
+                    val ty = jy + (r * sin(rad)).toInt()
+                    huntAngle = angle
+                    huntSince = System.currentTimeMillis()
+                    huntHold = true
+                    val t = Thread {
+                        try {
+                            BotAccessibility.instance?.holdDirection(jx, jy, tx, ty, 0, 0, false) { huntHold && active(g) }
+                        } catch (e: Exception) {}
+                    }
+                    huntThread = t
+                    t.start()
+                }
+
+                private fun stopHunt() {
+                    if (!huntHold && huntThread == null) return
+                    huntHold = false
+                    BotAccessibility.instance?.tap(px("joyFX", 15f, w), px("joyFY", 70f, h))
+                    try { huntThread?.join(3000) } catch (e: Exception) {}
+                    huntThread = null
+                    prevSig = null
+                    stuckCount = 0
+                }
+
+                /** Un pas de chasse : on tient une direction, on en change si l'écran ne bouge plus (obstacle) ou de temps en temps. */
+                private fun huntStep(g: Int, bmp: Bitmap) {
+                    val cfg = Store.cfg(this)
+                    val now = System.currentTimeMillis()
+                    if (!huntHold) {
+                        startHunt(g, rnd.nextInt(360))
+                    } else if (huntThread?.isAlive != true) {
+                        startHunt(g, huntAngle)
+                    }
+                    val sig = signature(bmp)
+                    val prev = prevSig
+                    prevSig = sig
+                    val thr = cfg.getInt("huntStuck", 4)
+                    val turnEvery = cfg.getInt("huntTurn", 12)
+                    var turn = false
+                    if (prev != null && now - huntSince > 1500) {
+                        if (diff(sig, prev) < thr) stuckCount++ else stuckCount = 0
+                        if (stuckCount >= 3) turn = true
+                    }
+                    if (turnEvery > 0 && now - huntSince > turnEvery * 1000L) turn = true
+                    if (turn) {
+                        val a = (huntAngle + 90 + rnd.nextInt(181)) % 360
+                        stopHunt()
+                        startHunt(g, a)
+                    }
+                    setLabel("■ " + L.t("o_hunt_run") + " " + huntAngle + "°")
+                }
+
+                // ------------------------------------------------------------ combats
                 /** Petit boss : l'animal attaque ; si MA vie passe sous le seuil, mon perso bouge jusqu'à ce qu'elle remonte. */
-                private fun fightSmall(g: Int): Boolean {
+                private fun fightSmall(g: Int) {
                     val cfg = Store.cfg(this)
                     val jx = px("joyFX", 15f, w)
                     val jy = px("joyFY", 70f, h)
@@ -727,7 +1073,6 @@ jobs:
                     var missing = 0
                     var dead = 0
                     var lastPet = 0L
-                    var killed = false
 
                     fun startFlee() {
                         if (fleeing) return
@@ -760,7 +1105,7 @@ jobs:
                                 missing++
                             } else if (t.cur <= 0) {
                                 dead++
-                                if (dead >= 2) { killed = true; break }
+                                if (dead >= 2) break
                             } else {
                                 missing = 0
                                 dead = 0
@@ -780,11 +1125,11 @@ jobs:
                         Thread.sleep(300)
                     }
                     stopFlee()
-                    return killed
+                    refHist.clear()
                 }
 
-                /** Gros boss : tourne autour tant que alive() ne dit pas que le boss est fini. Renvoie true s'il est mort. */
-                private fun circleBoss(g: Int, alive: () -> Int): Boolean {
+                /** Gros boss : tourne autour tant que alive() ne dit pas que le boss est fini. */
+                private fun circleBoss(g: Int, alive: () -> Int) {
                     val cfg = Store.cfg(this)
                     val jx = px("joyFX", 15f, w)
                     val jy = px("joyFY", 70f, h)
@@ -819,7 +1164,7 @@ jobs:
                         // un nouveau geste coupe aussitôt le maintien : le joystick est relâché tout de suite
                         BotAccessibility.instance?.tap(jx, jy)
                         try { t.join(3000) } catch (e: Exception) {}
-                        return dead >= 2
+                        return
                     }
 
                     var angle = 0.0
@@ -835,36 +1180,15 @@ jobs:
                         else if (a == MISSING) missing++
                         else if (a == DEAD) { dead++; if (dead >= 2) missing = maxMiss }
                     }
-                    return dead >= 2
-                }
-
-                /** Après la mort d'un boss : rejoue la séquence d'appuis enregistrée (ouvrir les coffres). */
-                private fun runLoot(g: Int, force: Boolean) {
-                    val cfg = Store.cfg(this)
-                    if (!force && cfg.getInt("loot", 0) != 1) return
-                    val acc = BotAccessibility.instance ?: return
-                    val pts = try { JSONArray(cfg.getString("lootPts", "[]")) } catch (e: Exception) { JSONArray() }
-                    if (pts.length() == 0) return
-                    val first = if (force) 500L else cfg.getInt("lootStart", 2000).toLong()
-                    val delay = cfg.getInt("lootDelay", 800).toLong()
-                    val repeat = cfg.getInt("lootRepeat", 1).coerceIn(1, 30)
-                    setLabel("■ " + L.t("o_loot_run"))
-                    Thread.sleep(first)
-                    for (r in 0 until repeat) {
-                        for (i in 0 until pts.length()) {
-                            if (!force && !active(g)) return
-                            val p = pts.getJSONArray(i)
-                            acc.tap((p.getDouble(0) * w / 100.0).toInt(), (p.getDouble(1) * h / 100.0).toInt())
-                            Thread.sleep(delay)
-                        }
-                    }
                 }
 
                 override fun onDestroy() {
                     running = false
                     holding = false
+                    huntHold = false
                     gen++
                     try { loopThread?.join(1500) } catch (e: Exception) {}
+                    stopPulse()
                     try { boxOv?.let { wm?.removeView(it) } } catch (e: Exception) {}
                     try { vd?.release() } catch (e: Exception) {}
                     try { reader?.close() } catch (e: Exception) {}
@@ -907,23 +1231,44 @@ jobs:
                 private var done = ""
                 private var mode = "buttons"
                 private var step = 0
-                private var lootPts = JSONArray()
+                private var macroIdx = -1
 
                 override fun onBind(intent: Intent?): IBinder? = null
 
                 override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                     L.init(this)
                     mode = intent?.getStringExtra("mode") ?: "buttons"
+                    macroIdx = intent?.getIntExtra("index", -1) ?: -1
                     when (mode) {
                         "zone" -> { steps = listOf(L.t("c_z1"), L.t("c_z2")); keys = listOf("hp1", "hp2"); done = L.t("c_done_zone") }
                         "self" -> { steps = listOf(L.t("c_s1"), L.t("c_s2")); keys = listOf("me1", "me2"); done = L.t("c_done_zone") }
-                        "loot" -> { steps = listOf(L.t("c_loot_n") + "1"); keys = listOf("loot"); done = L.t("c_done_loot") }
+                        "macro" -> { steps = listOf(L.t("c_macro_n") + "1"); keys = listOf("macro"); done = L.t("c_done_macro") }
                         else -> { steps = listOf(L.t("c_joy"), L.t("c_btn")); keys = listOf("joy", "btn"); done = L.t("c_done_btn") }
                     }
                     step = 0
                     handler.postDelayed({ show() }, 12000)
                     return START_NOT_STICKY
                 }
+
+                /** Ajoute un point à la macro en cours d'enregistrement (null = vide la liste de points). */
+                private fun setMacroPoints(add: JSONArray?) {
+                    try {
+                        val cfg = Store.cfg(this)
+                        val arr = JSONArray(cfg.getString("macros", "[]"))
+                        val o = arr.getJSONObject(macroIdx)
+                        if (add == null) {
+                            o.put("p", JSONArray())
+                        } else {
+                            val pts = o.optJSONArray("p") ?: JSONArray()
+                            pts.put(add)
+                            o.put("p", pts)
+                        }
+                        cfg.edit().putString("macros", arr.toString()).apply()
+                    } catch (e: Exception) {}
+                }
+
+                private fun macroCount(): Int =
+                    try { JSONArray(Store.cfg(this).getString("macros", "[]")).getJSONObject(macroIdx).getJSONArray("p").length() } catch (e: Exception) { 0 }
 
                 @Suppress("DEPRECATION")
                 private fun show() {
@@ -934,10 +1279,7 @@ jobs:
                     val sw = dm.widthPixels.toFloat()
                     val sh = dm.heightPixels.toFloat()
                     val cfg = Store.cfg(this)
-                    if (mode == "loot") {
-                        lootPts = JSONArray()
-                        cfg.edit().putString("lootPts", "[]").apply()
-                    }
+                    if (mode == "macro") setMacroPoints(null)
 
                     val frame = FrameLayout(this)
                     frame.setBackgroundColor(0xCC000000.toInt())
@@ -963,11 +1305,11 @@ jobs:
                             Gravity.BOTTOM or Gravity.START
                         )
                     )
-                    if (mode == "loot") {
+                    if (mode == "macro") {
                         val fin = Button(this)
-                        fin.text = L.t("c_loot_done")
+                        fin.text = L.t("c_macro_done")
                         fin.setOnClickListener {
-                            Toast.makeText(this, L.t("c_done_loot") + " (" + lootPts.length() + ")", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, L.t("c_done_macro") + " (" + macroCount() + ")", Toast.LENGTH_LONG).show()
                             stopSelf()
                         }
                         frame.addView(
@@ -983,11 +1325,10 @@ jobs:
                         if (ev.action == MotionEvent.ACTION_DOWN) {
                             val xp = ev.rawX / sw * 100f
                             val yp = ev.rawY / sh * 100f
-                            if (mode == "loot") {
-                                lootPts.put(JSONArray().put(xp.toDouble()).put(yp.toDouble()))
-                                cfg.edit().putString("lootPts", lootPts.toString()).apply()
+                            if (mode == "macro") {
+                                setMacroPoints(JSONArray().put(xp.toDouble()).put(yp.toDouble()))
                                 step++
-                                label.text = L.t("c_loot_n") + (step + 1)
+                                label.text = L.t("c_macro_n") + (step + 1)
                             } else {
                                 cfg.edit().putFloat(keys[step] + "FX", xp).putFloat(keys[step] + "FY", yp).apply()
                                 step++
@@ -1025,6 +1366,64 @@ jobs:
             }
             WCEOF
             mkdir -p app/src/main/java/com/example/wcbot
+            cat > app/src/main/java/com/example/wcbot/Fx.kt <<'WCEOF'
+            package com.example.wcbot
+
+            import android.content.Context
+            import android.graphics.Canvas
+            import android.graphics.Color
+            import android.graphics.Paint
+            import android.graphics.Typeface
+            import android.view.View
+            import java.util.Random
+
+            object Fx {
+                fun withAlpha(color: Int, a: Int): Int = (color and 0x00FFFFFF) or (a shl 24)
+            }
+
+            /** Fond animé : pluie de caractères verts, discrète. */
+            class RainView(ctx: Context) : View(ctx) {
+                private val chars = "01ABCDEF<>/#%=+".toCharArray()
+                private val paint = Paint()
+                private val rnd = Random()
+                private val colW = 22f
+                private val lineH = 24f
+                private var cols = 0
+                private var ys = FloatArray(0)
+                private var speeds = FloatArray(0)
+
+                init {
+                    paint.typeface = Typeface.MONOSPACE
+                    paint.textSize = 24f
+                }
+
+                override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                    cols = (w / colW).toInt()
+                    ys = FloatArray(cols) { rnd.nextFloat() * h }
+                    speeds = FloatArray(cols) { 3f + rnd.nextFloat() * 7f }
+                }
+
+                override fun onDraw(canvas: Canvas) {
+                    val h = height
+                    for (i in 0 until cols) {
+                        val x = i * colW
+                        for (k in 0 until 7) {
+                            val y = ys[i] - k * lineH
+                            if (y < 0f || y > h) continue
+                            paint.color = Color.argb(150 - k * 20, 0, 255, 65)
+                            canvas.drawText(chars, rnd.nextInt(chars.size), 1, x, y, paint)
+                        }
+                        ys[i] += speeds[i]
+                        if (ys[i] - 7 * lineH > h) {
+                            ys[i] = 0f
+                            speeds[i] = 3f + rnd.nextFloat() * 7f
+                        }
+                    }
+                    postInvalidateDelayed(60)
+                }
+            }
+            WCEOF
+            mkdir -p app/src/main/java/com/example/wcbot
             cat > app/src/main/java/com/example/wcbot/Lang.kt <<'WCEOF'
             package com.example.wcbot
 
@@ -1046,55 +1445,64 @@ jobs:
                 fun t(k: String): String = (if (lang == "en") en[k] else fr[k]) ?: fr[k] ?: k
 
                 private val fr = mapOf(
-                    "tab_home" to "CORE", "tab_profiles" to "MATRIX", "tab_modules" to "MODULES", "tab_settings" to "SYS",
-                    "banner" to "▌WCB//NEXUS   build 0x2F4A   kernel r7",
-                    "prompt" to "root@neuro-link:~# ./wcb --init --mode=ocr",
-                    "st_matrix" to "MATRIX.ACTIVE", "st_pos" to "INPUT.MAP", "st_zt" to "VISION.T", "st_zs" to "VISION.S",
-                    "st_acc" to "RELAY", "st_loot" to "LOOT.SEQ",
-                    "unset" to "non défini", "steps" to "étape(s)",
-                    "sec_perm" to "[0x01] ACCESS.GRANT", "hint_perm" to "# autorisations système",
-                    "sec_pos" to "[0x02] INPUT.MAPPING", "hint_pos" to "# 3a joystick + attaque · 3b zone vie cible · 3c zone de ma vie",
-                    "sec_launch" to "[0x03] EXEC.CORE", "hint_launch" to "# lancement du bot",
-                    "b_overlay" to "1a · OVERLAY.AUTH", "b_access" to "1b · RELAY.ENABLE",
-                    "b_3a" to "3a · INPUT.MAP", "b_3b" to "3b · VISION.ZONE.T", "b_3c" to "3c · VISION.ZONE.S",
-                    "b_test" to "SELF.TEST · gestes (dans 8 s)",
-                    "b_start" to "EXEC · START", "b_quit" to "ABORT · KILL.PROC",
-                    "tip_play" to "# en jeu : glissez le bouton flottant · ≡ ouvre la console · appui long = KILL",
-                    "t_overlay" to "Autorisez d'abord l'affichage par-dessus les applis (1a)",
+                    "tab_home" to "ACCUEIL", "tab_modules" to "MODULES", "tab_cmd" to "COMMANDES", "tab_settings" to "RÉGLAGES",
+                    "banner" to "▌WCB · v2 · mode scan",
+                    "prompt" to "user@tablette:~$ ./wcb --scan",
+                    "boot1" to "init système", "boot2" to "module scan (OCR)", "boot3" to "accessibilité", "boot4" to "overlay",
+                    "st_pos" to "commandes de jeu", "st_zt" to "scan cible", "st_zs" to "scan ma vie", "st_acc" to "accessibilité", "st_cmd" to "commandes",
+                    "unset" to "à régler", "cmds_n" to "commande(s)",
+                    "sec_perm" to "[01] AUTORISATIONS", "hint_perm" to "# à faire une seule fois",
+                    "sec_pos" to "[02] POSITIONS", "hint_pos" to "# touchez l'écran pour dire où sont les boutons et les nombres de vie",
+                    "sec_launch" to "[03] LANCEMENT", "hint_launch" to "# démarre le bot, puis ouvrez WildCraft",
+                    "b_overlay" to "1a · Autoriser l'overlay", "b_access" to "1b · Activer l'accessibilité",
+                    "b_3a" to "3a · Joystick + bouton attaque", "b_3b" to "3b · Zone de vie de la cible", "b_3c" to "3c · Zone de ma vie",
+                    "b_test" to "Tester les gestes (dans 8 s)",
+                    "b_start" to "DÉMARRER", "b_quit" to "ARRÊTER LE BOT",
+                    "tip_play" to "# en jeu : déplacez le bouton flottant · ≡ ouvre le menu · appui long = arrêter",
+                    "t_overlay" to "Autorisez d'abord l'overlay, c'est-à-dire l'affichage par-dessus les applis (1a)",
                     "t_access" to "Activez d'abord le service d'accessibilité (1b)",
                     "t_pos" to "Placez d'abord le joystick et le bouton d'attaque (3a)",
-                    "t_zone" to "Placez d'abord la zone du nombre de vie de la cible (3b)",
+                    "t_zone" to "Placez d'abord la zone de vie de la cible (3b)",
                     "t_stopped" to "Bot arrêté",
                     "t_calib" to "Ouvrez WildCraft : le réglage démarre dans 12 secondes",
                     "t_test" to "Ouvrez WildCraft : test dans 8 secondes",
                     "t_open" to "Ouvrez WildCraft et utilisez le bouton flottant ▶",
-                    "t_noseq" to "Aucune séquence enregistrée (MODULES, LOOT.PROTOCOL)",
-                    "sec_profiles" to "[0x10] MATRIX.SLOTS", "hint_profiles" to "# chaque profil garde ses positions et réglages (ex : Solo, Multi)",
-                    "prof_active" to "actif", "prof_new" to "[0x11] MATRIX.NEW",
-                    "prof_name" to "ID du profil", "prof_create" to "SLOT.CREATE", "prof_dup" to "SLOT.CLONE",
-                    "prof_exists" to "Ce nom existe déjà", "prof_empty" to "Donnez un nom au profil",
-                    "prof_del_q" to "Supprimer ce profil ?", "yes" to "Oui", "no" to "Non",
-                    "sec_vitals" to "[0x20] VITALS.GUARD",
-                    "hint_vitals" to "# petits boss : si MA vie passe sous le seuil, mon perso bouge. Gros boss : tour en cercle comme avant",
-                    "mod_surv" to "VITALS.GUARD actif",
+                    "t_norec" to "Cette commande n'a aucun appui enregistré",
+                    "sec_hunt" to "[10] CHASSE AUTO",
+                    "hint_hunt" to "# le perso avance tout seul, change de direction s'il est bloqué et attaque les PNJ qu'il voit (à activer aussi depuis le menu flottant)",
+                    "mod_hunt" to "Chasse auto activée",
+                    "set_stuck" to "Détection de blocage : écran presque immobile sous (1 à 20)",
+                    "set_turn" to "Changer de direction toutes les (secondes, 0 = jamais)",
+                    "sec_vitals" to "[20] SURVIE",
+                    "hint_vitals" to "# petits boss : si MA vie est basse, mon perso bouge. Gros boss : il tourne en cercle",
+                    "mod_surv" to "Survie activée",
                     "set_big" to "Gros boss à partir de (vie)",
                     "set_low" to "Bouger quand ma vie passe sous (%)",
                     "set_resume" to "Reprendre quand elle remonte à (%)",
                     "set_flee" to "Direction de fuite",
-                    "sec_loot" to "[0x30] LOOT.PROTOCOL",
-                    "hint_loot" to "# après la mort d'un boss : rejoue vos appuis (menu, bouton, bouton...)",
-                    "mod_loot" to "LOOT.PROTOCOL actif",
-                    "b_seq_rec" to "SEQ.RECORD · placer les boutons",
-                    "b_seq_test" to "SEQ.RUN · test (dans 8 s)",
-                    "set_lstart" to "Attente après la mort du boss (ms)",
-                    "set_ldelay" to "Pause entre deux appuis (ms)",
-                    "set_lrepeat" to "Répéter la séquence (fois)",
-                    "sec_lang" to "[0x40] LOCALE", "sec_detect" to "[0x41] VISION.OCR", "sec_boss" to "[0x42] THREAT.ENGINE",
-                    "hint_detect" to "# lecture du nombre de vie de la cible",
-                    "hint_boss" to "# comportement face aux boss",
-                    "set_hpboss" to "Vie à partir de laquelle c'est un BOSS (ex : 10000)",
-                    "set_miss" to "Lectures ratées avant la fin du boss (1 = environ 0,3 s)",
-                    "set_fixed" to "Joystick en mode fixe (désactivé = libre)",
+                    "sec_cmds" to "[30] COMMANDES",
+                    "hint_cmds" to "# suites d'appuis : lancées depuis le menu flottant, ou répétées automatiquement",
+                    "cmd_add" to "+ ajouter une commande", "cmd_none" to "Aucune commande pour l'instant.",
+                    "cmd_name" to "Nom (ex : Potion)", "cmd_mode" to "Mode",
+                    "cm0" to "Manuelle", "cm1" to "Répétée",
+                    "cmd_sec" to "Intervalle entre deux lancements (secondes)",
+                    "cmd_delay" to "Pause entre deux appuis (ms)",
+                    "cmd_press" to "Durée d'un appui (ms ; 600 = appui long)",
+                    "cmd_rep" to "Répéter la suite (fois)",
+                    "cmd_new" to "Nouvelle commande", "cmd_edit_t" to "Modifier la commande",
+                    "cmd_save" to "Enregistrer", "cmd_cancel" to "Annuler",
+                    "cmd_edit" to "Modifier", "cmd_rec" to "Appuis", "cmd_test" to "Test", "cmd_del" to "Suppr.",
+                    "cmd_steps" to "appui(s)", "cmd_norec" to "aucun appui enregistré", "cmd_every" to "toutes les",
+                    "sec_lang" to "[40] LANGUE", "sec_detect" to "[41] LECTURE DES VIES", "sec_boss" to "[42] COMBAT DE BOSS", "sec_ui" to "[43] AFFICHAGE",
+                    "hint_detect" to "# le bot lit le nombre de vie de la cible à l'écran (OCR)",
+                    "hint_boss" to "# comportement face aux gros boss",
+                    "set_tmode" to "Comment reconnaître un boss",
+                    "tm0" to "Auto (selon la vie)", "tm1" to "Tout = PNJ", "tm2" to "Tout = boss",
+                    "hints_sw" to "Afficher les commentaires gris",
+                    "anim_sw" to "Animations",
+                    "set_hpboss" to "Un boss a au moins cette vie (ex : 10000)",
+                    "set_miss" to "Lectures ratées avant la fin du combat (1 ≈ 0,3 s)",
+                    "set_fixed" to "Joystick fixe (désactivé = libre)",
                     "set_dir" to "Direction tenue autour du gros boss",
                     "set_radius" to "Amplitude du joystick",
                     "set_atk" to "Taper sur l'attaque pendant le boss",
@@ -1104,71 +1512,84 @@ jobs:
                     "c_z2" to "CIBLE : touchez le coin BAS-DROIT (autour du nombre seulement)",
                     "c_s1" to "MA VIE : touchez le coin HAUT-GAUCHE de la zone du nombre",
                     "c_s2" to "MA VIE : touchez le coin BAS-DROIT (autour du nombre seulement)",
-                    "c_loot_n" to "Touchez le bouton n° ",
-                    "c_loot_done" to "Terminé",
-                    "c_done_btn" to "Positions enregistrées ✔", "c_done_zone" to "Zone enregistrée ✔", "c_done_loot" to "Séquence enregistrée ✔",
+                    "c_macro_n" to "Touchez l'appui n° ",
+                    "c_macro_done" to "Terminé",
+                    "c_done_btn" to "Positions enregistrées ✔", "c_done_zone" to "Zone enregistrée ✔", "c_done_macro" to "Commande enregistrée ✔",
                     "c_cancel" to "Annuler",
-                    "o_title" to "// CTRL.PANEL", "o_threat" to "// THREAT.ENGINE", "o_vitals" to "// VITALS.GUARD", "o_loot" to "// LOOT.PROTOCOL",
-                    "o_hint" to "# effet au prochain combat",
-                    "o_dir" to "Direction (°)", "o_hp" to "Boss si vie ≥", "o_big" to "Gros boss ≥", "o_radius" to "Amplitude joystick",
+                    "o_title" to "// MENU", "o_hint" to "# effet au prochain combat",
+                    "o_hunt" to "// CHASSE", "o_huntT" to "Chasse auto", "o_stuck" to "Seuil de blocage", "o_turn" to "Virage auto (s)",
+                    "o_target" to "// CIBLES", "o_tmode" to "Boss", "to0" to "AUTO", "to1" to "TOUT = PNJ", "to2" to "TOUT = BOSS",
+                    "o_asboss" to "▸ Cette cible = BOSS", "o_asnpc" to "▸ Cette cible = PNJ",
+                    "o_nothing" to "aucune cible lue pour l'instant", "o_set" to "boss à partir de",
+                    "o_hp" to "Boss si vie ≥", "o_big" to "Gros boss ≥",
+                    "o_boss" to "// COMBAT DE BOSS", "o_dir" to "Direction (°)", "o_radius" to "Amplitude joystick",
                     "o_atk" to "Attaque pendant boss", "o_joy" to "Joystick", "o_fixed" to "FIXE", "o_free" to "LIBRE",
-                    "o_surv" to "Survie", "o_low" to "Bouger sous (%)", "o_resume" to "Reprise (%)", "o_flee" to "Fuite (°)",
-                    "o_lootT" to "Loot auto", "o_run" to "▸ SEQ.RUN maintenant",
-                    "o_yes" to "OUI", "o_no" to "NON", "o_quit" to "[ KILL.PROC ]",
-                    "o_noimg" to "pas d'image reçue", "o_nonum" to "aucun nombre lu", "o_accoff" to "RELAIS OFF",
-                    "o_life" to "vie", "o_me" to "moi", "o_npc" to "PNJ", "o_loot_run" to "LOOT en cours"
+                    "o_vitals" to "// SURVIE", "o_surv" to "Survie", "o_low" to "Bouger sous (%)", "o_resume" to "Reprise (%)", "o_flee" to "Fuite (°)",
+                    "o_cmds" to "// COMMANDES", "o_nocmd" to "(aucune commande enregistrée)",
+                    "o_yes" to "OUI", "o_no" to "NON", "o_quit" to "[ ARRÊTER ]",
+                    "o_noimg" to "pas d'image reçue", "o_nonum" to "aucun nombre lu", "o_accoff" to "ACCESSIBILITÉ OFF",
+                    "o_life" to "vie", "o_me" to "moi", "o_npc" to "PNJ", "o_hunt_run" to "CHASSE", "o_cmd_run" to "COMMANDE"
                 )
 
                 private val en = mapOf(
-                    "tab_home" to "CORE", "tab_profiles" to "MATRIX", "tab_modules" to "MODULES", "tab_settings" to "SYS",
-                    "banner" to "▌WCB//NEXUS   build 0x2F4A   kernel r7",
-                    "prompt" to "root@neuro-link:~# ./wcb --init --mode=ocr",
-                    "st_matrix" to "MATRIX.ACTIVE", "st_pos" to "INPUT.MAP", "st_zt" to "VISION.T", "st_zs" to "VISION.S",
-                    "st_acc" to "RELAY", "st_loot" to "LOOT.SEQ",
-                    "unset" to "unset", "steps" to "step(s)",
-                    "sec_perm" to "[0x01] ACCESS.GRANT", "hint_perm" to "# system permissions",
-                    "sec_pos" to "[0x02] INPUT.MAPPING", "hint_pos" to "# 3a joystick + attack · 3b target HP zone · 3c own HP zone",
-                    "sec_launch" to "[0x03] EXEC.CORE", "hint_launch" to "# bot launch",
-                    "b_overlay" to "1a · OVERLAY.AUTH", "b_access" to "1b · RELAY.ENABLE",
-                    "b_3a" to "3a · INPUT.MAP", "b_3b" to "3b · VISION.ZONE.T", "b_3c" to "3c · VISION.ZONE.S",
-                    "b_test" to "SELF.TEST · gestures (in 8 s)",
-                    "b_start" to "EXEC · START", "b_quit" to "ABORT · KILL.PROC",
-                    "tip_play" to "# in game: drag the floating button · ≡ opens the console · long press = KILL",
-                    "t_overlay" to "First allow display over other apps (1a)",
+                    "tab_home" to "HOME", "tab_modules" to "MODULES", "tab_cmd" to "COMMANDS", "tab_settings" to "SETTINGS",
+                    "banner" to "▌WCB · v2 · scan mode",
+                    "prompt" to "user@tablet:~$ ./wcb --scan",
+                    "boot1" to "system init", "boot2" to "scan module (OCR)", "boot3" to "accessibility", "boot4" to "overlay",
+                    "st_pos" to "game controls", "st_zt" to "target scan", "st_zs" to "own HP scan", "st_acc" to "accessibility", "st_cmd" to "commands",
+                    "unset" to "to set", "cmds_n" to "command(s)",
+                    "sec_perm" to "[01] PERMISSIONS", "hint_perm" to "# only needed once",
+                    "sec_pos" to "[02] POSITIONS", "hint_pos" to "# touch the screen to show where the buttons and the HP numbers are",
+                    "sec_launch" to "[03] LAUNCH", "hint_launch" to "# starts the bot, then open WildCraft",
+                    "b_overlay" to "1a · Allow the overlay", "b_access" to "1b · Enable accessibility",
+                    "b_3a" to "3a · Joystick + attack button", "b_3b" to "3b · Target HP zone", "b_3c" to "3c · Own HP zone",
+                    "b_test" to "Test the gestures (in 8 s)",
+                    "b_start" to "START", "b_quit" to "STOP THE BOT",
+                    "tip_play" to "# in game: move the floating button · ≡ opens the menu · long press = stop",
+                    "t_overlay" to "First allow the overlay, meaning display over other apps (1a)",
                     "t_access" to "First enable the accessibility service (1b)",
                     "t_pos" to "First place the joystick and the attack button (3a)",
-                    "t_zone" to "First place the target HP number zone (3b)",
+                    "t_zone" to "First place the target HP zone (3b)",
                     "t_stopped" to "Bot stopped",
                     "t_calib" to "Open WildCraft: setup starts in 12 seconds",
                     "t_test" to "Open WildCraft: test in 8 seconds",
                     "t_open" to "Open WildCraft and use the floating ▶ button",
-                    "t_noseq" to "No sequence recorded (MODULES, LOOT.PROTOCOL)",
-                    "sec_profiles" to "[0x10] MATRIX.SLOTS", "hint_profiles" to "# each profile keeps its own positions and settings (e.g. Solo, Multi)",
-                    "prof_active" to "active", "prof_new" to "[0x11] MATRIX.NEW",
-                    "prof_name" to "Profile ID", "prof_create" to "SLOT.CREATE", "prof_dup" to "SLOT.CLONE",
-                    "prof_exists" to "This name already exists", "prof_empty" to "Give the profile a name",
-                    "prof_del_q" to "Delete this profile?", "yes" to "Yes", "no" to "No",
-                    "sec_vitals" to "[0x20] VITALS.GUARD",
-                    "hint_vitals" to "# small bosses: if MY health drops below the threshold, my character moves. Big bosses: circling as before",
-                    "mod_surv" to "VITALS.GUARD enabled",
+                    "t_norec" to "This command has no recorded taps",
+                    "sec_hunt" to "[10] AUTO HUNT",
+                    "hint_hunt" to "# the character walks by itself, turns when blocked and attacks the NPCs it sees (can also be switched on from the floating menu)",
+                    "mod_hunt" to "Auto hunt enabled",
+                    "set_stuck" to "Blocked detection: screen almost still below (1 to 20)",
+                    "set_turn" to "Change direction every (seconds, 0 = never)",
+                    "sec_vitals" to "[20] SURVIVAL",
+                    "hint_vitals" to "# small bosses: if MY health is low, my character moves. Big bosses: it circles around",
+                    "mod_surv" to "Survival enabled",
                     "set_big" to "Big boss from (HP)",
                     "set_low" to "Move when my HP drops below (%)",
                     "set_resume" to "Resume when it climbs back to (%)",
                     "set_flee" to "Escape direction",
-                    "sec_loot" to "[0x30] LOOT.PROTOCOL",
-                    "hint_loot" to "# after a boss dies: replays your taps (menu, button, button...)",
-                    "mod_loot" to "LOOT.PROTOCOL enabled",
-                    "b_seq_rec" to "SEQ.RECORD · place the buttons",
-                    "b_seq_test" to "SEQ.RUN · test (in 8 s)",
-                    "set_lstart" to "Wait after the boss dies (ms)",
-                    "set_ldelay" to "Pause between two taps (ms)",
-                    "set_lrepeat" to "Repeat the sequence (times)",
-                    "sec_lang" to "[0x40] LOCALE", "sec_detect" to "[0x41] VISION.OCR", "sec_boss" to "[0x42] THREAT.ENGINE",
-                    "hint_detect" to "# reading the target's HP number",
-                    "hint_boss" to "# behavior against bosses",
-                    "set_hpboss" to "HP from which it is a BOSS (e.g. 10000)",
-                    "set_miss" to "Failed reads before the boss is over (1 = about 0.3 s)",
-                    "set_fixed" to "Fixed joystick mode (off = free)",
+                    "sec_cmds" to "[30] COMMANDS",
+                    "hint_cmds" to "# tap sequences: started from the floating menu, or repeated automatically",
+                    "cmd_add" to "+ add a command", "cmd_none" to "No command yet.",
+                    "cmd_name" to "Name (e.g. Potion)", "cmd_mode" to "Mode",
+                    "cm0" to "Manual", "cm1" to "Repeated",
+                    "cmd_sec" to "Interval between two runs (seconds)",
+                    "cmd_delay" to "Pause between two taps (ms)",
+                    "cmd_press" to "Duration of one tap (ms; 600 = long press)",
+                    "cmd_rep" to "Repeat the sequence (times)",
+                    "cmd_new" to "New command", "cmd_edit_t" to "Edit command",
+                    "cmd_save" to "Save", "cmd_cancel" to "Cancel",
+                    "cmd_edit" to "Edit", "cmd_rec" to "Taps", "cmd_test" to "Test", "cmd_del" to "Del.",
+                    "cmd_steps" to "tap(s)", "cmd_norec" to "no tap recorded", "cmd_every" to "every",
+                    "sec_lang" to "[40] LANGUAGE", "sec_detect" to "[41] HP READING", "sec_boss" to "[42] BOSS FIGHT", "sec_ui" to "[43] DISPLAY",
+                    "hint_detect" to "# the bot reads the target's HP number on screen (OCR)",
+                    "hint_boss" to "# behavior against big bosses",
+                    "set_tmode" to "How to recognize a boss",
+                    "tm0" to "Auto (by HP)", "tm1" to "All = NPC", "tm2" to "All = boss",
+                    "hints_sw" to "Show the grey comments",
+                    "anim_sw" to "Animations",
+                    "set_hpboss" to "A boss has at least this HP (e.g. 10000)",
+                    "set_miss" to "Failed reads before the fight is over (1 ≈ 0.3 s)",
+                    "set_fixed" to "Fixed joystick (off = free)",
                     "set_dir" to "Direction held around the big boss",
                     "set_radius" to "Joystick amplitude",
                     "set_atk" to "Tap attack during the boss",
@@ -1178,19 +1599,23 @@ jobs:
                     "c_z2" to "TARGET: touch the BOTTOM-RIGHT corner (around the number only)",
                     "c_s1" to "MY HP: touch the TOP-LEFT corner of the number zone",
                     "c_s2" to "MY HP: touch the BOTTOM-RIGHT corner (around the number only)",
-                    "c_loot_n" to "Touch button no. ",
-                    "c_loot_done" to "Done",
-                    "c_done_btn" to "Positions saved ✔", "c_done_zone" to "Zone saved ✔", "c_done_loot" to "Sequence saved ✔",
+                    "c_macro_n" to "Touch tap no. ",
+                    "c_macro_done" to "Done",
+                    "c_done_btn" to "Positions saved ✔", "c_done_zone" to "Zone saved ✔", "c_done_macro" to "Command saved ✔",
                     "c_cancel" to "Cancel",
-                    "o_title" to "// CTRL.PANEL", "o_threat" to "// THREAT.ENGINE", "o_vitals" to "// VITALS.GUARD", "o_loot" to "// LOOT.PROTOCOL",
-                    "o_hint" to "# applies to the next fight",
-                    "o_dir" to "Direction (°)", "o_hp" to "Boss if HP ≥", "o_big" to "Big boss ≥", "o_radius" to "Joystick amplitude",
+                    "o_title" to "// MENU", "o_hint" to "# applies to the next fight",
+                    "o_hunt" to "// HUNT", "o_huntT" to "Auto hunt", "o_stuck" to "Blocked threshold", "o_turn" to "Auto turn (s)",
+                    "o_target" to "// TARGETS", "o_tmode" to "Boss", "to0" to "AUTO", "to1" to "ALL = NPC", "to2" to "ALL = BOSS",
+                    "o_asboss" to "▸ This target = BOSS", "o_asnpc" to "▸ This target = NPC",
+                    "o_nothing" to "no target read yet", "o_set" to "boss from",
+                    "o_hp" to "Boss if HP ≥", "o_big" to "Big boss ≥",
+                    "o_boss" to "// BOSS FIGHT", "o_dir" to "Direction (°)", "o_radius" to "Joystick amplitude",
                     "o_atk" to "Attack during boss", "o_joy" to "Joystick", "o_fixed" to "FIXED", "o_free" to "FREE",
-                    "o_surv" to "Survival", "o_low" to "Move below (%)", "o_resume" to "Resume (%)", "o_flee" to "Escape (°)",
-                    "o_lootT" to "Auto loot", "o_run" to "▸ SEQ.RUN now",
-                    "o_yes" to "YES", "o_no" to "NO", "o_quit" to "[ KILL.PROC ]",
-                    "o_noimg" to "no image received", "o_nonum" to "no number read", "o_accoff" to "RELAY OFF",
-                    "o_life" to "HP", "o_me" to "me", "o_npc" to "NPC", "o_loot_run" to "LOOT running"
+                    "o_vitals" to "// SURVIVAL", "o_surv" to "Survival", "o_low" to "Move below (%)", "o_resume" to "Resume (%)", "o_flee" to "Escape (°)",
+                    "o_cmds" to "// COMMANDS", "o_nocmd" to "(no command recorded)",
+                    "o_yes" to "YES", "o_no" to "NO", "o_quit" to "[ STOP ]",
+                    "o_noimg" to "no image received", "o_nonum" to "no number read", "o_accoff" to "ACCESSIBILITY OFF",
+                    "o_life" to "HP", "o_me" to "me", "o_npc" to "NPC", "o_hunt_run" to "HUNT", "o_cmd_run" to "COMMAND"
                 )
             }
             WCEOF
@@ -1198,6 +1623,7 @@ jobs:
             cat > app/src/main/java/com/example/wcbot/MainActivity.kt <<'WCEOF'
             package com.example.wcbot
 
+            import android.animation.ValueAnimator
             import android.app.Activity
             import android.app.AlertDialog
             import android.content.Intent
@@ -1219,6 +1645,7 @@ jobs:
             import android.text.style.ForegroundColorSpan
             import android.util.DisplayMetrics
             import android.view.Gravity
+            import android.view.View
             import android.view.ViewGroup
             import android.widget.Button
             import android.widget.EditText
@@ -1230,6 +1657,7 @@ jobs:
             import android.widget.TextView
             import android.widget.Toast
             import org.json.JSONArray
+            import org.json.JSONObject
 
             class MainActivity : Activity() {
                 private val GREEN = 0xFF00FF41.toInt()
@@ -1241,18 +1669,20 @@ jobs:
                 private val FAINT = 0xFF4E7A5B.toInt()
                 private val BG = 0xFF050A05.toInt()
                 private val PANEL = 0xFF0D1A0D.toInt()
-                private val CARD = 0xFF081008.toInt()
                 private val REQ_CAPTURE = 3
 
                 private var tab = 0
                 private var content: FrameLayout? = null
                 private var tabBar: LinearLayout? = null
                 private var status: TextView? = null
+                private var pulse: ValueAnimator? = null
                 private val handler = Handler(Looper.getMainLooper())
 
                 private fun cfg() = Store.cfg(this)
                 private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
                 private fun toast(k: String) { Toast.makeText(this, L.t(k), Toast.LENGTH_LONG).show() }
+                private fun hintsOn(): Boolean = Store.app(this).getInt("hints", 1) == 1
+                private fun animOn(): Boolean = Store.app(this).getInt("anim", 1) == 1
 
                 // ---------------------------------------------------------------- style
                 private fun outline(stroke: Int, fill: Int, radius: Int): GradientDrawable {
@@ -1263,10 +1693,26 @@ jobs:
                     return d
                 }
 
-                private fun styled(b: Button, color: Int) {
+                private fun gradientFill(color: Int, radius: Int): GradientDrawable {
+                    val d = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Fx.withAlpha(color, 70), 0xFF0B140B.toInt()))
+                    d.setStroke(dp(1) + 1, color)
+                    d.cornerRadius = dp(radius).toFloat()
+                    return d
+                }
+
+                private fun cardBg(): GradientDrawable {
+                    val d = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF0E2316.toInt(), 0xFF060C07.toInt()))
+                    d.setStroke(dp(1) + 1, DIM)
+                    d.cornerRadius = dp(8).toFloat()
+                    return d
+                }
+
+                /** Bouton dégradé ; renvoie le fond normal pour pouvoir le faire pulser. */
+                private fun styled(b: Button, color: Int): GradientDrawable {
+                    val normal = gradientFill(color, 6)
                     val sl = StateListDrawable()
                     sl.addState(intArrayOf(android.R.attr.state_pressed), outline(color, color, 6))
-                    sl.addState(intArrayOf(), outline(color, PANEL, 6))
+                    sl.addState(intArrayOf(), normal)
                     b.background = sl
                     b.setTextColor(ColorStateList(arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf()), intArrayOf(BG, color)))
                     b.typeface = Typeface.MONOSPACE
@@ -1274,6 +1720,7 @@ jobs:
                     b.textSize = 14f
                     b.gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     b.setPadding(dp(14), dp(10), dp(14), dp(10))
+                    return normal
                 }
 
                 private fun styleSwitch(sw: Switch) {
@@ -1309,13 +1756,17 @@ jobs:
                     return tv
                 }
 
-                /** Carte avec un titre technique et un commentaire en gris. */
+                /** Petit texte gris, masqué si l'option "commentaires gris" est coupée. */
+                private fun note(parent: LinearLayout, t: String, top: Int) {
+                    if (hintsOn()) text(parent, t, FAINT, 11f, top)
+                }
+
                 private fun section(box: LinearLayout, title: String, hint: String): LinearLayout {
                     text(box, "── " + title + " ──", CYAN, 13f, 22)
-                    if (hint.isNotEmpty()) text(box, hint, FAINT, 11f, 2)
+                    if (hint.isNotEmpty()) note(box, hint, 2)
                     val card = LinearLayout(this)
                     card.orientation = LinearLayout.VERTICAL
-                    card.background = outline(DIM, CARD, 8)
+                    card.background = cardBg()
                     card.setPadding(dp(12), dp(6), dp(12), dp(14))
                     box.addView(card, lp(8))
                     return card
@@ -1343,6 +1794,28 @@ jobs:
                     styleSwitch(sw)
                     sw.isChecked = cfg().getInt(key, def) == 1
                     sw.setOnCheckedChangeListener { _, c -> cfg().edit().putInt(key, if (c) 1 else 0).apply() }
+                    row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(sw)
+                    parent.addView(row, lp(12))
+                }
+
+                /** Interrupteur lié aux réglages de l'appli (pas du jeu) ; recharge l'onglet quand on le change. */
+                private fun appSwitchRow(parent: LinearLayout, labelKey: String, key: String) {
+                    val row = LinearLayout(this)
+                    row.orientation = LinearLayout.HORIZONTAL
+                    row.gravity = Gravity.CENTER_VERTICAL
+                    val tv = TextView(this)
+                    tv.text = L.t(labelKey)
+                    tv.setTextColor(SOFT)
+                    tv.typeface = Typeface.MONOSPACE
+                    tv.textSize = 13f
+                    val sw = Switch(this)
+                    styleSwitch(sw)
+                    sw.isChecked = Store.app(this).getInt(key, 1) == 1
+                    sw.setOnCheckedChangeListener { _, c ->
+                        Store.app(this).edit().putInt(key, if (c) 1 else 0).apply()
+                        showTab(tab)
+                    }
                     row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     row.addView(sw)
                     parent.addView(row, lp(12))
@@ -1441,15 +1914,18 @@ jobs:
 
                 override fun onDestroy() {
                     handler.removeCallbacksAndMessages(null)
+                    pulse?.cancel()
                     super.onDestroy()
                 }
 
                 private fun showTab(i: Int) {
                     handler.removeCallbacksAndMessages(null)
+                    pulse?.cancel()
+                    pulse = null
                     tab = i
                     val bar = tabBar ?: return
                     bar.removeAllViews()
-                    val names = listOf("tab_home", "tab_profiles", "tab_modules", "tab_settings")
+                    val names = listOf("tab_home", "tab_modules", "tab_cmd", "tab_settings")
                     for ((idx, k) in names.withIndex()) {
                         val b = Button(this)
                         b.text = L.t(k)
@@ -1459,7 +1935,7 @@ jobs:
                         b.minWidth = 0
                         b.setPadding(dp(4), dp(10), dp(4), dp(10))
                         if (idx == i) {
-                            b.background = outline(GREEN, CARD, 6)
+                            b.background = gradientFill(GREEN, 6)
                             b.setTextColor(GREEN)
                         } else {
                             b.setBackgroundColor(0)
@@ -1470,24 +1946,41 @@ jobs:
                     }
                     val c = content ?: return
                     c.removeAllViews()
-                    c.addView(
-                        when (i) {
-                            0 -> tabHome()
-                            1 -> tabProfiles()
-                            2 -> tabModules()
-                            else -> tabSettings()
-                        }
-                    )
+                    val page: View = when (i) {
+                        0 -> tabHome()
+                        1 -> tabModules()
+                        2 -> tabCommands()
+                        else -> tabSettings()
+                    }
+                    c.addView(page)
+                    if (animOn()) {
+                        page.alpha = 0f
+                        page.translationY = dp(14).toFloat()
+                        page.animate().alpha(1f).translationY(0f).setDuration(220).start()
+                    }
                 }
 
-                // ---------------------------------------------------------------- onglet CORE
+                // ---------------------------------------------------------------- onglet ACCUEIL
                 private fun tabHome(): ScrollView {
                     val (sv, box) = newPage()
-                    text(box, L.t("banner"), FAINT, 11f, 0)
-                    text(box, L.t("prompt"), DIM, 11f, 2)
-                    val title = text(box, "> WILDCRAFT BOT_", GREEN, 26f, 6)
+                    if (hintsOn()) {
+                        text(box, L.t("banner"), FAINT, 11f, 0)
+                        text(box, L.t("prompt"), DIM, 11f, 2)
+                    }
 
-                    // curseur clignotant
+                    // bandeau : pluie de caractères derrière le titre
+                    val banner = FrameLayout(this)
+                    banner.background = outline(DIM, 0xFF030703.toInt(), 8)
+                    if (animOn()) banner.addView(RainView(this), FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    val title = TextView(this)
+                    title.text = "> WILDCRAFT BOT_"
+                    title.setTextColor(GREEN)
+                    title.typeface = Typeface.MONOSPACE
+                    title.textSize = 26f
+                    title.setPadding(dp(12), 0, dp(12), dp(10))
+                    banner.addView(title, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+                    box.addView(banner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(110)))
+
                     var on = true
                     val blink = object : Runnable {
                         override fun run() {
@@ -1498,31 +1991,31 @@ jobs:
                     }
                     handler.postDelayed(blink, 550)
 
-                    // séquence de démarrage
-                    val boot = text(box, "", FAINT, 11f, 6)
-                    val acc = BotAccessibility.instance != null
-                    val ov = Settings.canDrawOverlays(this)
-                    val lines = listOf(
-                        "> kernel.init ............ OK",
-                        "> vision.ocr.mount ....... OK",
-                        "> relay.access ........... " + (if (acc) "OK" else "WAIT"),
-                        "> overlay.hud ............ " + (if (ov) "OK" else "WAIT"),
-                        "> matrix.load [" + Store.active(this) + "] .. OK"
-                    )
-                    var idx = 0
-                    val bootRun = object : Runnable {
-                        override fun run() {
-                            if (idx < lines.size) {
-                                boot.append(lines[idx] + "\n")
-                                idx++
-                                handler.postDelayed(this, 130)
+                    if (hintsOn()) {
+                        val boot = text(box, "", FAINT, 11f, 8)
+                        val acc = BotAccessibility.instance != null
+                        val ov = Settings.canDrawOverlays(this)
+                        val lines = listOf(
+                            "> " + L.t("boot1") + " ........ OK",
+                            "> " + L.t("boot2") + " ........ OK",
+                            "> " + L.t("boot3") + " ........ " + (if (acc) "OK" else "WAIT"),
+                            "> " + L.t("boot4") + " ........ " + (if (ov) "OK" else "WAIT")
+                        )
+                        var idx = 0
+                        val bootRun = object : Runnable {
+                            override fun run() {
+                                if (idx < lines.size) {
+                                    boot.append(lines[idx] + "\n")
+                                    idx++
+                                    handler.postDelayed(this, 130)
+                                }
                             }
                         }
+                        handler.postDelayed(bootRun, 150)
                     }
-                    handler.postDelayed(bootRun, 150)
 
                     val st = text(box, "", GREEN, 13f, 10)
-                    st.background = outline(DIM, PANEL, 8)
+                    st.background = cardBg()
                     st.setPadding(dp(12), dp(10), dp(12), dp(10))
                     status = st
 
@@ -1533,15 +2026,28 @@ jobs:
                     button(s1, L.t("b_access"), GREEN) { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
 
                     val s2 = section(box, L.t("sec_pos"), L.t("hint_pos"))
-                    button(s2, L.t("b_3a"), CYAN) { calibrate("buttons") }
-                    button(s2, L.t("b_3b"), CYAN) { calibrate("zone") }
-                    button(s2, L.t("b_3c"), CYAN) { calibrate("self") }
+                    button(s2, L.t("b_3a"), CYAN) { calibrate("buttons", -1) }
+                    button(s2, L.t("b_3b"), CYAN) { calibrate("zone", -1) }
+                    button(s2, L.t("b_3c"), CYAN) { calibrate("self", -1) }
                     button(s2, L.t("b_test"), AMBER) { testGestures() }
 
                     val s3 = section(box, L.t("sec_launch"), L.t("hint_launch"))
-                    button(s3, L.t("b_start"), GREEN) { start() }
+                    val go = button(s3, L.t("b_start"), GREEN) { start() }
                     button(s3, L.t("b_quit"), RED) { quitBot() }
-                    text(s3, L.t("tip_play"), FAINT, 11f, 10)
+                    note(s3, L.t("tip_play"), 10)
+
+                    if (animOn()) {
+                        val bg = ((go.background as StateListDrawable).getCurrent() as? GradientDrawable)
+                        if (bg != null) {
+                            val a = ValueAnimator.ofInt(90, 255)
+                            a.duration = 1000
+                            a.repeatMode = ValueAnimator.REVERSE
+                            a.repeatCount = ValueAnimator.INFINITE
+                            a.addUpdateListener { bg.setStroke(dp(1) + 1, Fx.withAlpha(GREEN, it.animatedValue as Int)) }
+                            pulse = a
+                            a.start()
+                        }
+                    }
                     refreshStatus()
                     return sv
                 }
@@ -1553,8 +2059,10 @@ jobs:
                     sb.append(label).append(" : ").append(value).append("\n")
                 }
 
-                private fun lootCount(): Int =
-                    try { JSONArray(cfg().getString("lootPts", "[]")).length() } catch (e: Exception) { 0 }
+                private fun macroArray(): JSONArray =
+                    try { JSONArray(cfg().getString("macros", "[]")) } catch (e: Exception) { JSONArray() }
+
+                private fun saveMacros(a: JSONArray) { cfg().edit().putString("macros", a.toString()).apply() }
 
                 private fun refreshStatus() {
                     val c = cfg()
@@ -1562,84 +2070,25 @@ jobs:
                     val zt = c.contains("hp1FX") && c.contains("hp2FX")
                     val zs = c.contains("me1FX") && c.contains("me2FX")
                     val acc = BotAccessibility.instance != null
-                    val n = lootCount()
+                    val n = macroArray().length()
                     val sb = SpannableStringBuilder()
-                    statusLine(sb, true, L.t("st_matrix"), Store.active(this))
                     statusLine(sb, pos, L.t("st_pos"), if (pos) "OK" else L.t("unset"))
                     statusLine(sb, zt, L.t("st_zt"), if (zt) "OK" else L.t("unset"))
                     statusLine(sb, zs, L.t("st_zs"), if (zs) "OK" else L.t("unset"))
                     statusLine(sb, acc, L.t("st_acc"), if (acc) "ON" else "OFF")
-                    statusLine(sb, n > 0, L.t("st_loot"), n.toString() + " " + L.t("steps"))
+                    statusLine(sb, true, L.t("st_cmd"), n.toString() + " " + L.t("cmds_n"))
                     status?.text = sb
-                }
-
-                // ---------------------------------------------------------------- onglet MATRIX (profils)
-                private fun tabProfiles(): ScrollView {
-                    val (sv, box) = newPage()
-                    text(box, L.t("tab_profiles"), GREEN, 22f, 0)
-                    val list = section(box, L.t("sec_profiles"), L.t("hint_profiles"))
-                    val active = Store.active(this)
-                    for (name in Store.profiles(this)) {
-                        val row = LinearLayout(this)
-                        row.orientation = LinearLayout.HORIZONTAL
-                        val isActive = name == active
-                        val b = Button(this)
-                        b.text = (if (isActive) "● " else "○ ") + name + (if (isActive) "   [" + L.t("prof_active") + "]" else "")
-                        styled(b, if (isActive) GREEN else DIM)
-                        b.setOnClickListener { Store.setActive(this, name); showTab(1) }
-                        row.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                        if (!isActive) {
-                            val d = Button(this)
-                            d.text = "✕"
-                            styled(d, RED)
-                            d.gravity = Gravity.CENTER
-                            d.setOnClickListener { confirmDelete(name) }
-                            val l = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                            l.leftMargin = dp(8)
-                            row.addView(d, l)
-                        }
-                        list.addView(row, lp(8))
-                    }
-
-                    val s2 = section(box, L.t("prof_new"), "")
-                    val et = EditText(this)
-                    et.hint = L.t("prof_name")
-                    et.setHintTextColor(DIM)
-                    et.setTextColor(GREEN)
-                    et.typeface = Typeface.MONOSPACE
-                    et.background = outline(DIM, PANEL, 4)
-                    et.setPadding(dp(12), dp(8), dp(12), dp(8))
-                    et.setSingleLine(true)
-                    s2.addView(et, lp(8))
-                    button(s2, L.t("prof_create"), GREEN) {
-                        val n = et.text.toString().trim()
-                        if (n.isEmpty()) toast("prof_empty")
-                        else if (Store.exists(this, n)) toast("prof_exists")
-                        else { Store.add(this, n); Store.setActive(this, n); showTab(1) }
-                    }
-                    button(s2, L.t("prof_dup"), CYAN) {
-                        var n = active + " 2"
-                        var k = 2
-                        while (Store.exists(this, n)) { k++; n = active + " " + k }
-                        Store.duplicate(this, active, n)
-                        Store.setActive(this, n)
-                        showTab(1)
-                    }
-                    return sv
-                }
-
-                private fun confirmDelete(name: String) {
-                    AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                        .setMessage(L.t("prof_del_q") + "\n" + name)
-                        .setPositiveButton(L.t("yes")) { _, _ -> Store.delete(this, name); showTab(1) }
-                        .setNegativeButton(L.t("no"), null)
-                        .show()
                 }
 
                 // ---------------------------------------------------------------- onglet MODULES
                 private fun tabModules(): ScrollView {
                     val (sv, box) = newPage()
                     text(box, L.t("tab_modules"), GREEN, 22f, 0)
+
+                    val sh = section(box, L.t("sec_hunt"), L.t("hint_hunt"))
+                    switchRow(sh, "mod_hunt", "hunt", 0)
+                    numField(sh, "set_stuck", "huntStuck", 4)
+                    numField(sh, "set_turn", "huntTurn", 12)
 
                     val sv1 = section(box, L.t("sec_vitals"), L.t("hint_vitals"))
                     switchRow(sv1, "mod_surv", "surv", 0)
@@ -1648,20 +2097,136 @@ jobs:
                     numField(sv1, "set_resume", "selfResume", 70)
                     text(sv1, L.t("set_flee"), SOFT, 12f, 14)
                     compass(sv1, "dirFlee", 180)
-                    button(sv1, L.t("b_3c"), CYAN) { calibrate("self") }
-
-                    val sl = section(box, L.t("sec_loot"), L.t("hint_loot"))
-                    switchRow(sl, "mod_loot", "loot", 0)
-                    text(sl, "# " + lootCount() + " " + L.t("steps"), FAINT, 11f, 8)
-                    button(sl, L.t("b_seq_rec"), CYAN) { calibrate("loot") }
-                    numField(sl, "set_lstart", "lootStart", 2000)
-                    numField(sl, "set_ldelay", "lootDelay", 800)
-                    numField(sl, "set_lrepeat", "lootRepeat", 1)
-                    button(sl, L.t("b_seq_test"), AMBER) { testLoot() }
+                    button(sv1, L.t("b_3c"), CYAN) { calibrate("self", -1) }
                     return sv
                 }
 
-                // ---------------------------------------------------------------- onglet SYS
+                // ---------------------------------------------------------------- onglet COMMANDES
+                private fun tabCommands(): ScrollView {
+                    val (sv, box) = newPage()
+                    text(box, L.t("tab_cmd"), GREEN, 22f, 0)
+                    val arr = macroArray()
+                    val list = section(box, L.t("sec_cmds"), L.t("hint_cmds"))
+                    if (arr.length() == 0) text(list, L.t("cmd_none"), SOFT, 13f, 8)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val head = LinearLayout(this)
+                        head.orientation = LinearLayout.HORIZONTAL
+                        head.gravity = Gravity.CENTER_VERTICAL
+                        val nameTv = TextView(this)
+                        nameTv.text = o.optString("n", "?")
+                        nameTv.setTextColor(GREEN)
+                        nameTv.typeface = Typeface.MONOSPACE
+                        nameTv.textSize = 16f
+                        head.addView(nameTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        val repeated = o.optInt("m", 0) == 1
+                        if (repeated) {
+                            val sw = Switch(this)
+                            styleSwitch(sw)
+                            sw.isChecked = o.optInt("e", 1) == 1
+                            sw.setOnCheckedChangeListener { _, c ->
+                                val a = macroArray()
+                                a.getJSONObject(i).put("e", if (c) 1 else 0)
+                                saveMacros(a)
+                            }
+                            head.addView(sw)
+                        }
+                        list.addView(head, lp(14))
+
+                        val n = o.optJSONArray("p")?.length() ?: 0
+                        val summary = L.t(if (repeated) "cm1" else "cm0") +
+                            (if (repeated) " · " + L.t("cmd_every") + " " + o.optInt("s", 30) + " s" else "") +
+                            " · " + (if (n > 0) n.toString() + " " + L.t("cmd_steps") else L.t("cmd_norec"))
+                        text(list, summary, if (n > 0) SOFT else AMBER, 12f, 4)
+
+                        val row = LinearLayout(this)
+                        row.orientation = LinearLayout.HORIZONTAL
+                        fun small(t: String, color: Int, a: () -> Unit) {
+                            val b = Button(this)
+                            b.text = t
+                            styled(b, color)
+                            b.textSize = 12f
+                            b.gravity = Gravity.CENTER
+                            b.setPadding(dp(4), dp(10), dp(4), dp(10))
+                            b.setOnClickListener { a() }
+                            val l = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            l.rightMargin = dp(6)
+                            row.addView(b, l)
+                        }
+                        small(L.t("cmd_edit"), GREEN) { editMacro(i) }
+                        small(L.t("cmd_rec"), CYAN) { calibrate("macro", i) }
+                        small(L.t("cmd_test"), AMBER) { testMacro(i) }
+                        small(L.t("cmd_del"), RED) {
+                            val a = macroArray()
+                            a.remove(i)
+                            saveMacros(a)
+                            showTab(2)
+                        }
+                        list.addView(row, lp(8))
+                    }
+                    button(box, L.t("cmd_add"), GREEN) { editMacro(-1) }
+                    return sv
+                }
+
+                private fun editMacro(idx: Int) {
+                    val arr = macroArray()
+                    val old = if (idx >= 0) arr.getJSONObject(idx) else JSONObject()
+                    var mode = old.optInt("m", 0)
+
+                    val sv = ScrollView(this)
+                    sv.setBackgroundColor(BG)
+                    val box = LinearLayout(this)
+                    box.orientation = LinearLayout.VERTICAL
+                    box.setPadding(dp(16), dp(16), dp(16), dp(8))
+                    sv.addView(box)
+
+                    fun field(hint: String, value: String, numeric: Boolean): EditText {
+                        text(box, hint, SOFT, 12f, 12)
+                        val et = EditText(this)
+                        et.setText(value)
+                        if (numeric) et.inputType = InputType.TYPE_CLASS_NUMBER
+                        et.setTextColor(GREEN)
+                        et.typeface = Typeface.MONOSPACE
+                        et.background = outline(DIM, PANEL, 4)
+                        et.setPadding(dp(12), dp(8), dp(12), dp(8))
+                        box.addView(et, lp(4))
+                        return et
+                    }
+
+                    val nameEt = field(L.t("cmd_name"), old.optString("n", ""), false)
+                    text(box, L.t("cmd_mode"), SOFT, 12f, 14)
+                    choices(box, listOf(L.t("cm0"), L.t("cm1")), mode, 2) { mode = it }
+                    val secEt = field(L.t("cmd_sec"), old.optInt("s", 30).toString(), true)
+                    val delayEt = field(L.t("cmd_delay"), old.optInt("d", 800).toString(), true)
+                    val pressEt = field(L.t("cmd_press"), old.optInt("h", 60).toString(), true)
+                    val repEt = field(L.t("cmd_rep"), old.optInt("r", 1).toString(), true)
+
+                    AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                        .setTitle(if (idx >= 0) L.t("cmd_edit_t") else L.t("cmd_new"))
+                        .setView(sv)
+                        .setPositiveButton(L.t("cmd_save")) { _, _ ->
+                            val o = JSONObject()
+                            val n = nameEt.text.toString().trim()
+                            o.put("n", if (n.isEmpty()) "Cmd" else n)
+                            o.put("p", old.optJSONArray("p") ?: JSONArray())
+                            o.put("m", mode)
+                            o.put("s", (secEt.text.toString().toIntOrNull() ?: 30).coerceAtLeast(1))
+                            o.put("d", (delayEt.text.toString().toIntOrNull() ?: 800).coerceIn(0, 60000))
+                            o.put("h", (pressEt.text.toString().toIntOrNull() ?: 60).coerceIn(60, 10000))
+                            o.put("r", (repEt.text.toString().toIntOrNull() ?: 1).coerceIn(1, 30))
+                            o.put("e", old.optInt("e", 1))
+                            val a = macroArray()
+                            var at = idx
+                            if (idx >= 0) a.put(idx, o) else { a.put(o); at = a.length() - 1 }
+                            saveMacros(a)
+                            showTab(2)
+                            if (idx < 0) calibrate("macro", at)
+                        }
+                        .setNegativeButton(L.t("cmd_cancel"), null)
+                        .show()
+                }
+
+                // ---------------------------------------------------------------- onglet RÉGLAGES
                 private fun tabSettings(): ScrollView {
                     val (sv, box) = newPage()
                     text(box, L.t("tab_settings"), GREEN, 22f, 0)
@@ -1673,6 +2238,10 @@ jobs:
                     }
 
                     val sd = section(box, L.t("sec_detect"), L.t("hint_detect"))
+                    text(sd, L.t("set_tmode"), SOFT, 12f, 12)
+                    choices(sd, listOf(L.t("tm0"), L.t("tm1"), L.t("tm2")), cfg().getInt("tmode", 0), 3) { i ->
+                        cfg().edit().putInt("tmode", i).apply()
+                    }
                     numField(sd, "set_hpboss", "hpBoss", 10000)
                     numField(sd, "set_miss", "bossMiss", 4)
 
@@ -1696,6 +2265,10 @@ jobs:
                     })
                     sb.addView(seek, lp(4))
                     switchRow(sb, "set_atk", "atkBoss", 0)
+
+                    val su = section(box, L.t("sec_ui"), "")
+                    appSwitchRow(su, "hints_sw", "hints")
+                    appSwitchRow(su, "anim_sw", "anim")
                     return sv
                 }
 
@@ -1707,10 +2280,11 @@ jobs:
                     toast("t_stopped")
                 }
 
-                private fun calibrate(mode: String) {
+                private fun calibrate(mode: String, index: Int) {
                     if (!Settings.canDrawOverlays(this)) { toast("t_overlay"); return }
                     val cs = Intent(this, CalibService::class.java)
                     cs.putExtra("mode", mode)
+                    cs.putExtra("index", index)
                     startService(cs)
                     toast("t_calib")
                     moveTaskToBack(true)
@@ -1747,26 +2321,27 @@ jobs:
                 }
 
                 @Suppress("DEPRECATION")
-                private fun testLoot() {
-                    val c = cfg()
+                private fun testMacro(idx: Int) {
                     val acc = BotAccessibility.instance
                     if (acc == null) { toast("t_access"); return }
-                    val pts = try { JSONArray(c.getString("lootPts", "[]")) } catch (e: Exception) { JSONArray() }
-                    if (pts.length() == 0) { toast("t_noseq"); return }
+                    val o = try { macroArray().getJSONObject(idx) } catch (e: Exception) { return }
+                    val pts = o.optJSONArray("p") ?: JSONArray()
+                    if (pts.length() == 0) { toast("t_norec"); return }
                     val dm = DisplayMetrics()
                     windowManager.defaultDisplay.getRealMetrics(dm)
-                    val delay = c.getInt("lootDelay", 800).toLong()
-                    val repeat = c.getInt("lootRepeat", 1).coerceIn(1, 30)
+                    val delay = o.optInt("d", 800).toLong()
+                    val press = maxOf(60, o.optInt("h", 60)).toLong()
+                    val rep = o.optInt("r", 1).coerceIn(1, 30)
                     toast("t_test")
                     moveTaskToBack(true)
                     Thread {
                         try {
                             Thread.sleep(8000)
-                            for (r in 0 until repeat) {
+                            for (r in 0 until rep) {
                                 for (i in 0 until pts.length()) {
                                     val p = pts.getJSONArray(i)
-                                    acc.tap((p.getDouble(0) * dm.widthPixels / 100.0).toInt(), (p.getDouble(1) * dm.heightPixels / 100.0).toInt())
-                                    Thread.sleep(delay)
+                                    acc.tap((p.getDouble(0) * dm.widthPixels / 100.0).toInt(), (p.getDouble(1) * dm.heightPixels / 100.0).toInt(), press)
+                                    Thread.sleep(press + delay)
                                 }
                             }
                         } catch (e: Exception) {}
@@ -1802,79 +2377,11 @@ jobs:
 
             import android.content.Context
             import android.content.SharedPreferences
-            import org.json.JSONArray
 
-            /** Profils : chaque profil a son propre fichier de réglages (positions, réglages, commandes). */
+            /** Réglages de l'appli (un seul jeu de réglages). */
             object Store {
-                private fun app(ctx: Context): SharedPreferences = ctx.getSharedPreferences("app", Context.MODE_PRIVATE)
-
-                fun profiles(ctx: Context): MutableList<String> {
-                    val out = ArrayList<String>()
-                    try {
-                        val arr = JSONArray(app(ctx).getString("profiles", "[\"Solo\",\"Multi\"]"))
-                        for (i in 0 until arr.length()) out.add(arr.getString(i))
-                    } catch (e: Exception) {}
-                    if (out.isEmpty()) { out.add("Solo"); out.add("Multi") }
-                    return out
-                }
-
-                private fun saveProfiles(ctx: Context, list: List<String>) {
-                    val arr = JSONArray()
-                    for (p in list) arr.put(p)
-                    app(ctx).edit().putString("profiles", arr.toString()).apply()
-                }
-
-                fun active(ctx: Context): String {
-                    val a = app(ctx).getString("active", "Solo") ?: "Solo"
-                    val list = profiles(ctx)
-                    return if (list.contains(a)) a else list[0]
-                }
-
-                fun setActive(ctx: Context, name: String) {
-                    app(ctx).edit().putString("active", name).apply()
-                }
-
-                private fun key(name: String): String = name.lowercase().filter { it.isLetterOrDigit() }
-
-                fun exists(ctx: Context, name: String): Boolean = profiles(ctx).any { key(it) == key(name) }
-
-                fun cfgOf(ctx: Context, name: String): SharedPreferences {
-                    val file = if (name == "Solo") "cfg" else "cfg_" + key(name).ifEmpty { "x" }
-                    return ctx.getSharedPreferences(file, Context.MODE_PRIVATE)
-                }
-
-                /** Réglages du profil actif. */
-                fun cfg(ctx: Context): SharedPreferences = cfgOf(ctx, active(ctx))
-
-                fun add(ctx: Context, name: String) {
-                    val list = profiles(ctx)
-                    list.add(name)
-                    saveProfiles(ctx, list)
-                }
-
-                fun delete(ctx: Context, name: String) {
-                    val list = profiles(ctx)
-                    list.remove(name)
-                    cfgOf(ctx, name).edit().clear().apply()
-                    saveProfiles(ctx, list)
-                }
-
-                fun duplicate(ctx: Context, from: String, to: String) {
-                    val src = cfgOf(ctx, from).all
-                    val e = cfgOf(ctx, to).edit()
-                    e.clear()
-                    for ((k, v) in src) {
-                        when (v) {
-                            is Int -> e.putInt(k, v)
-                            is Float -> e.putFloat(k, v)
-                            is Long -> e.putLong(k, v)
-                            is Boolean -> e.putBoolean(k, v)
-                            is String -> e.putString(k, v)
-                        }
-                    }
-                    e.apply()
-                    add(ctx, to)
-                }
+                fun app(ctx: Context): SharedPreferences = ctx.getSharedPreferences("app", Context.MODE_PRIVATE)
+                fun cfg(ctx: Context): SharedPreferences = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
             }
             WCEOF
             mkdir -p app/src/main/res/values
