@@ -249,6 +249,14 @@ jobs:
                 private var huntSince = 0L
                 private var prevSig: IntArray? = null
                 private var stuckCount = 0
+                private var huntMode = 0
+                private var huntTurnUntil = 0L
+                private var huntNextTurn = 0L
+                private var forceTurn = false
+                private var targetSince = 0L
+                private var npcLastHp = -1L
+                private var npcLastDamage = 0L
+                private var ignoreUntil = 0L
                 private var w = 0
                 private var h = 0
                 private var recognizer: TextRecognizer? = null
@@ -665,8 +673,11 @@ jobs:
                     // chasse
                     p.addView(panelLabel(L.t("o_hunt"), CYAN), topMargin(16))
                     p.addView(toggleRow(L.t("o_huntT"), "hunt", yes, no, 0), topMargin(6))
-                    p.addView(stepper(L.t("o_stuck"), "huntStuck", 4, 1, 1, 20, false), topMargin(6))
+                    p.addView(stepper(L.t("o_fwd"), "huntFwd", 270, 15, 0, 345, true), topMargin(6))
+                    p.addView(stepper(L.t("o_approach"), "huntApproach", 3, 1, 1, 60, false), topMargin(6))
+                    p.addView(stepper(L.t("o_giveup"), "huntGiveUp", 15, 1, 3, 120, false), topMargin(6))
                     p.addView(stepper(L.t("o_turn"), "huntTurn", 12, 2, 0, 120, false), topMargin(6))
+                    p.addView(stepper(L.t("o_stuck"), "huntStuck", 4, 1, 1, 20, false), topMargin(6))
 
                     // cibles : boss ou PNJ
                     p.addView(panelLabel(L.t("o_target"), CYAN), topMargin(16))
@@ -898,9 +909,13 @@ jobs:
                     var noImage = 0
                     meMax = 0L
                     refHist.clear()
+                    targetSince = 0L
+                    npcLastHp = -1L
+                    ignoreUntil = 0L
                     try {
                         while (active(g)) {
                             val cfg = Store.cfg(this)
+                            val now = System.currentTimeMillis()
                             val btnX = px("btnFX", 90f, w)
                             val btnY = px("btnFY", 70f, h)
                             val bmp = grab()
@@ -912,13 +927,18 @@ jobs:
                             }
                             noImage = 0
                             val hp = readZone(bmp, "hp")
-                            if (hp == null || hp.cur <= 0) {
-                                // pas de cible : on avance (chasse) et on lance les commandes répétées
-                                refHist.clear()
-                                lastRef = 0L
+                            val hunting = cfg.getInt("hunt", 0) == 1
+                            if (hp == null || hp.cur <= 0 || now < ignoreUntil) {
+                                // pas de cible (ou cible abandonnée) : on cherche, et on lance les commandes répétées
+                                if (hp == null || hp.cur <= 0) {
+                                    refHist.clear()
+                                    lastRef = 0L
+                                    targetSince = 0L
+                                    npcLastHp = -1L
+                                }
                                 runRepeating(g)
-                                if (cfg.getInt("hunt", 0) == 1) {
-                                    huntStep(g, bmp)
+                                if (hunting) {
+                                    huntStep(g, bmp, "")
                                 } else {
                                     stopHunt()
                                     setLabel("■ " + L.t("o_nonum") + " (" + lastRaw.take(14) + ")")
@@ -927,14 +947,24 @@ jobs:
                                 continue
                             }
 
-                            // une cible est visible : on arrête de marcher
-                            stopHunt()
+                            // une cible est visible
                             val ref = hp.max ?: hp.cur
                             lastRef = ref
                             refHist.add(ref)
                             while (refHist.size > 3) refHist.removeAt(0)
                             val sorted = refHist.sorted()
                             val stable = sorted[(sorted.size - 1) / 2]
+                            // suivi des dégâts : la cible perd-elle de la vie ?
+                            if (targetSince == 0L) {
+                                targetSince = now
+                                npcLastHp = hp.cur
+                                npcLastDamage = now
+                            } else if (hp.cur < npcLastHp) {
+                                npcLastDamage = now
+                                npcLastHp = hp.cur
+                            } else if (hp.cur > npcLastHp) {
+                                npcLastHp = hp.cur
+                            }
                             val bossMin = cfg.getInt("hpBoss", 10000).toLong()
                             val big = cfg.getInt("hpBig", 100000).toLong()
                             val tmode = cfg.getInt("tmode", 0)
@@ -948,28 +978,47 @@ jobs:
                             val mid = isBoss && surv && stable < big
                             val kind = if (!isBoss) L.t("o_npc") else if (mid) "MID" else "BOSS"
                             val acc = if (BotAccessibility.instance == null) " | " + L.t("o_accoff") else ""
-                            setLabel("■ " + L.t("o_life") + " " + hp.cur + (if (hp.max != null) "/" + hp.max else "") + " → " + kind + acc)
+                            val info = L.t("o_life") + " " + hp.cur + (if (hp.max != null) "/" + hp.max else "")
+                            setLabel("■ " + info + " → " + kind + acc)
 
                             if (!isBoss) {
-                                if (System.currentTimeMillis() - lastPet > 2000) {
-                                    BotAccessibility.instance?.tap(btnX, btnY)
-                                    lastPet = System.currentTimeMillis()
+                                val idle = now - npcLastDamage
+                                val approachAfter = cfg.getInt("huntApproach", 3) * 1000L
+                                val giveUp = cfg.getInt("huntGiveUp", 15) * 1000L
+                                if (hunting && idle > giveUp) {
+                                    // la cible ne perd toujours pas de vie : trop loin ou inatteignable, on passe à autre chose
+                                    ignoreUntil = now + 8000L
+                                    targetSince = 0L
+                                    forceTurn = true
+                                } else if (hunting && idle > approachAfter) {
+                                    // cible visible mais pas touchée : on avance vers elle
+                                    huntStep(g, bmp, info)
+                                } else {
+                                    stopHunt()
+                                    if (System.currentTimeMillis() - lastPet > 2000) {
+                                        BotAccessibility.instance?.tap(btnX, btnY)
+                                        lastPet = System.currentTimeMillis()
+                                    }
                                 }
                                 runRepeating(g)
-                            } else if (mid) {
-                                fightSmall(g)
                             } else {
-                                circleBoss(g) {
-                                    val b2 = grab()
-                                    if (b2 == null) {
-                                        UNKNOWN
-                                    } else {
-                                        val h2 = readZone(b2, "hp")
-                                        setLabel("■ BOSS " + L.t("o_life") + " " + (if (h2 != null) h2.cur.toString() else "?"))
-                                        if (h2 == null) MISSING else if (h2.cur <= 0) DEAD else ALIVE
+                                stopHunt()
+                                if (mid) {
+                                    fightSmall(g)
+                                } else {
+                                    circleBoss(g) {
+                                        val b2 = grab()
+                                        if (b2 == null) {
+                                            UNKNOWN
+                                        } else {
+                                            val h2 = readZone(b2, "hp")
+                                            setLabel("■ BOSS " + L.t("o_life") + " " + (if (h2 != null) h2.cur.toString() else "?"))
+                                            if (h2 == null) MISSING else if (h2.cur <= 0) DEAD else ALIVE
+                                        }
                                     }
                                 }
                                 refHist.clear()
+                                targetSince = 0L
                             }
                             Thread.sleep(300)
                         }
@@ -1016,41 +1065,71 @@ jobs:
                 }
 
                 private fun stopHunt() {
-                    if (!huntHold && huntThread == null) return
+                    if (!huntHold && huntThread == null) { huntMode = 0; return }
                     huntHold = false
                     BotAccessibility.instance?.tap(px("joyFX", 15f, w), px("joyFY", 70f, h))
                     try { huntThread?.join(3000) } catch (e: Exception) {}
                     huntThread = null
+                    huntMode = 0
                     prevSig = null
                     stuckCount = 0
                 }
 
-                /** Un pas de chasse : on tient une direction, on en change si l'écran ne bouge plus (obstacle) ou de temps en temps. */
-                private fun huntStep(g: Int, bmp: Bitmap) {
+                /** Tourne d'un quart de tour (gauche ou droite) pendant ms millisecondes, puis on repartira tout droit. */
+                private fun beginTurn(g: Int, fwd: Int, ms: Int) {
+                    val side = if (rnd.nextBoolean()) 90 else -90
+                    val angle = ((fwd + side) % 360 + 360) % 360
+                    stopHunt()
+                    huntMode = 1
+                    huntTurnUntil = System.currentTimeMillis() + ms
+                    startHunt(g, angle)
+                }
+
+                /**
+                 * Un pas de chasse : le perso avance TOUT DROIT (joystick vers l'avant), et ne tourne que par courts à-coups
+                 * quand l'écran ne bouge plus (obstacle) ou de temps en temps. Tenir un seul angle ferait tourner en rond.
+                 */
+                private fun huntStep(g: Int, bmp: Bitmap, info: String) {
                     val cfg = Store.cfg(this)
                     val now = System.currentTimeMillis()
-                    if (!huntHold) {
-                        startHunt(g, rnd.nextInt(360))
-                    } else if (huntThread?.isAlive != true) {
-                        startHunt(g, huntAngle)
-                    }
-                    val sig = signature(bmp)
-                    val prev = prevSig
-                    prevSig = sig
+                    val fwd = cfg.getInt("huntFwd", 270)
                     val thr = cfg.getInt("huntStuck", 4)
-                    val turnEvery = cfg.getInt("huntTurn", 12)
-                    var turn = false
-                    if (prev != null && now - huntSince > 1500) {
-                        if (diff(sig, prev) < thr) stuckCount++ else stuckCount = 0
-                        if (stuckCount >= 3) turn = true
+                    val every = cfg.getInt("huntTurn", 12)
+
+                    if (huntMode == 1) {
+                        // on est en train de tourner
+                        if (!huntHold || huntThread?.isAlive != true) startHunt(g, huntAngle)
+                        if (now >= huntTurnUntil) {
+                            stopHunt()
+                            startHunt(g, fwd)
+                            huntNextTurn = if (every > 0) now + every * 1000L else Long.MAX_VALUE
+                        }
+                    } else {
+                        if (!huntHold) {
+                            startHunt(g, fwd)
+                            huntNextTurn = if (every > 0) now + every * 1000L else Long.MAX_VALUE
+                        } else if (huntThread?.isAlive != true) {
+                            startHunt(g, fwd)
+                        }
+                        val sig = signature(bmp)
+                        val prev = prevSig
+                        prevSig = sig
+                        var stuck = false
+                        if (prev != null && now - huntSince > 1500) {
+                            if (diff(sig, prev) < thr) stuckCount++ else stuckCount = 0
+                            if (stuckCount >= 3) stuck = true
+                        }
+                        if (forceTurn) {
+                            forceTurn = false
+                            beginTurn(g, fwd, 900 + rnd.nextInt(900))
+                        } else if (stuck) {
+                            beginTurn(g, fwd, 700 + rnd.nextInt(1100))
+                        } else if (every > 0 && now >= huntNextTurn) {
+                            beginTurn(g, fwd, 300 + rnd.nextInt(900))
+                        }
                     }
-                    if (turnEvery > 0 && now - huntSince > turnEvery * 1000L) turn = true
-                    if (turn) {
-                        val a = (huntAngle + 90 + rnd.nextInt(181)) % 360
-                        stopHunt()
-                        startHunt(g, a)
-                    }
-                    setLabel("■ " + L.t("o_hunt_run") + " " + huntAngle + "°")
+                    val dir = if (huntMode == 1) "↺" else "↑"
+                    setLabel("■ " + L.t("o_hunt_run") + " " + dir + (if (info.isNotEmpty()) " | " + info else ""))
                 }
 
                 // ------------------------------------------------------------ combats
@@ -1468,17 +1547,17 @@ jobs:
                     "t_test" to "Ouvrez WildCraft : test dans 8 secondes",
                     "t_open" to "Ouvrez WildCraft et utilisez le bouton flottant ▶",
                     "t_norec" to "Cette commande n'a aucun appui enregistré",
-                    "sec_hunt" to "[10] CHASSE AUTO",
-                    "hint_hunt" to "# le perso avance tout seul, change de direction s'il est bloqué et attaque les PNJ qu'il voit (à activer aussi depuis le menu flottant)",
-                    "mod_hunt" to "Chasse auto activée",
-                    "set_stuck" to "Détection de blocage : écran presque immobile sous (1 à 20)",
-                    "set_turn" to "Changer de direction toutes les (secondes, 0 = jamais)",
-                    "sec_vitals" to "[20] SURVIE",
-                    "hint_vitals" to "# petits boss : si MA vie est basse, mon perso bouge. Gros boss : il tourne en cercle",
-                    "mod_surv" to "Survie activée",
+                    "sec_hunt" to "[10] CHASSE (trouver des PNJ)",
+                    "hint_hunt" to "# pour aller chercher des PNJ tout seul",
+                    "mod_hunt" to "Activer la chasse",
+                    "set_stuck" to "Tourner si l'écran ne bouge plus (1 à 20)",
+                    "set_turn" to "Tourner un peu toutes les (secondes, 0 = jamais)",
+                    "sec_vitals" to "[20] SURVIE (fuir si MA vie est basse)",
+                    "hint_vitals" to "# pour ne pas mourir contre un boss",
+                    "mod_surv" to "Activer la survie",
                     "set_big" to "Gros boss à partir de (vie)",
-                    "set_low" to "Bouger quand ma vie passe sous (%)",
-                    "set_resume" to "Reprendre quand elle remonte à (%)",
+                    "set_low" to "Fuir quand ma vie passe sous (%)",
+                    "set_resume" to "Revenir au combat quand elle remonte à (%)",
                     "set_flee" to "Direction de fuite",
                     "sec_cmds" to "[30] COMMANDES",
                     "hint_cmds" to "# suites d'appuis : lancées depuis le menu flottant, ou répétées automatiquement",
@@ -1493,19 +1572,19 @@ jobs:
                     "cmd_save" to "Enregistrer", "cmd_cancel" to "Annuler",
                     "cmd_edit" to "Modifier", "cmd_rec" to "Appuis", "cmd_test" to "Test", "cmd_del" to "Suppr.",
                     "cmd_steps" to "appui(s)", "cmd_norec" to "aucun appui enregistré", "cmd_every" to "toutes les",
-                    "sec_lang" to "[40] LANGUE", "sec_detect" to "[41] LECTURE DES VIES", "sec_boss" to "[42] COMBAT DE BOSS", "sec_ui" to "[43] AFFICHAGE",
+                    "sec_lang" to "[40] LANGUE", "sec_detect" to "[41] LECTURE DES VIES", "sec_boss" to "[41] RECONNAÎTRE UN BOSS", "sec_ui" to "[43] AFFICHAGE",
                     "hint_detect" to "# le bot lit le nombre de vie de la cible à l'écran (OCR)",
-                    "hint_boss" to "# comportement face aux gros boss",
-                    "set_tmode" to "Comment reconnaître un boss",
-                    "tm0" to "Auto (selon la vie)", "tm1" to "Tout = PNJ", "tm2" to "Tout = boss",
+                    "hint_boss" to "# le bot lit le nombre de vie de la cible à l'écran",
+                    "set_tmode" to "Comment le bot reconnaît un boss",
+                    "tm0" to "Selon sa vie", "tm1" to "Jamais (tout = PNJ)", "tm2" to "Toujours (tout = boss)",
                     "hints_sw" to "Afficher les commentaires gris",
                     "anim_sw" to "Animations",
-                    "set_hpboss" to "Un boss a au moins cette vie (ex : 10000)",
-                    "set_miss" to "Lectures ratées avant la fin du combat (1 ≈ 0,3 s)",
-                    "set_fixed" to "Joystick fixe (désactivé = libre)",
+                    "set_hpboss" to "Un monstre est un boss à partir de cette vie",
+                    "set_miss" to "Combat fini après ce nombre de lectures vides",
+                    "set_fixed" to "Joystick fixe",
                     "set_dir" to "Direction tenue autour du gros boss",
-                    "set_radius" to "Amplitude du joystick",
-                    "set_atk" to "Taper sur l'attaque pendant le boss",
+                    "set_radius" to "Distance du joystick",
+                    "set_atk" to "Taper aussi sur le bouton d'attaque",
                     "c_joy" to "Touchez le CENTRE du joystick de déplacement",
                     "c_btn" to "Touchez le bouton d'ATTAQUE",
                     "c_z1" to "CIBLE : touchez le coin HAUT-GAUCHE de la zone du nombre de vie",
@@ -1528,7 +1607,36 @@ jobs:
                     "o_cmds" to "// COMMANDES", "o_nocmd" to "(aucune commande enregistrée)",
                     "o_yes" to "OUI", "o_no" to "NON", "o_quit" to "[ ARRÊTER ]",
                     "o_noimg" to "pas d'image reçue", "o_nonum" to "aucun nombre lu", "o_accoff" to "ACCESSIBILITÉ OFF",
-                    "o_life" to "vie", "o_me" to "moi", "o_npc" to "PNJ", "o_hunt_run" to "CHASSE", "o_cmd_run" to "COMMANDE"
+                    "o_life" to "vie", "o_me" to "moi", "o_npc" to "PNJ", "o_hunt_run" to "CHASSE", "o_cmd_run" to "COMMANDE",
+                    "what_hunt" to "Quand aucune cible n'est visible, le perso marche tout droit et tourne de temps en temps pour chercher un PNJ. Dès qu'un PNJ apparaît, il l'attaque. S'il est trop loin pour être touché, le perso avance vers lui.",
+                    "set_hfwd" to "Direction pour avancer tout droit",
+                    "help_hfwd" to "Normalement ↑ : le joystick poussé vers le haut fait avancer le perso. Si votre perso tourne en rond, essayez une autre flèche.",
+                    "set_approach" to "Avancer vers la cible si elle ne perd pas de vie après (secondes)",
+                    "help_approach" to "Une barre de vie de PNJ peut apparaître alors qu'il est encore trop loin. Après ce délai sans dégâts, le perso se met à avancer.",
+                    "set_giveup" to "Abandonner la cible après (secondes)",
+                    "help_giveup" to "Si le PNJ ne perd toujours pas de vie, le bot passe à autre chose pendant quelques secondes.",
+                    "help_turn" to "Pour explorer au lieu de marcher en ligne droite sans fin.",
+                    "help_stuck" to "Quand le perso est bloqué par un obstacle, l'écran reste presque immobile : le bot tourne alors. Plus le nombre est grand, plus il se croit bloqué facilement.",
+                    "what_vitals" to "Ça sert pendant un combat contre un petit boss, et seulement à ça : si votre vie passe sous le seuil, le perso fuit, puis le combat reprend quand elle remonte. Ce n'est pas fait pour chercher des PNJ (c'est le rôle de la chasse). Un petit boss a une vie entre « un monstre est un boss à partir de » (RÉGLAGES) et « gros boss à partir de » (ci-dessous).",
+                    "help_big" to "Au-dessus de ce nombre, le perso tourne autour du boss. En dessous, c'est un petit boss : la survie s'applique.",
+                    "help_low" to "Exemple : 40 = le perso fuit quand il lui reste moins de 40 % de vie.",
+                    "help_resume" to "Doit être plus grand que le seuil de fuite, par exemple 70.",
+                    "help_flee" to "Dans quelle direction le perso court quand sa vie est basse.",
+                    "help_tmode" to "« Selon sa vie » : au-dessus du nombre ci-dessous, c'est un boss. Les deux autres choix forcent la réponse, utile si un boss a la même vie qu'un PNJ.",
+                    "help_hpboss" to "Exemple : 10000. Un monstre à 5000 de vie est un PNJ, un monstre à 155000 est un boss. Se règle aussi en jeu depuis le menu flottant.",
+                    "help_miss" to "Le bot lit la vie environ 3 fois par seconde. Si le combat s'arrête trop tôt, augmentez (4 = environ 1 seconde).",
+                    "sec_circle" to "[42] GROS BOSS : TOURNER AUTOUR",
+                    "hint_circle" to "# pendant que l'animal l'attaque",
+                    "what_circle" to "Contre un gros boss, le perso tourne autour pendant que l'animal attaque, jusqu'à ce que sa vie tombe à 0.",
+                    "help_fixed" to "Activé : le bot tient une seule direction. Désactivé : il fait tourner le joystick en rond.",
+                    "help_dir" to "→ = vers la droite, ← = vers la gauche. Essayez celle qui fait bien tourner votre perso autour du boss.",
+                    "help_radius" to "De combien le doigt glisse sur le joystick. Augmentez si le perso avance trop lentement.",
+                    "help_atk" to "Désactivé : seul l'animal attaque le boss.",
+                    "help_hints" to "Cache les petites lignes grises sous les titres.",
+                    "help_anim" to "Pluie de caractères, boutons qui pulsent, transitions.",
+                    "o_fwd" to "Avancer (°)",
+                    "o_approach" to "Approche après (s)",
+                    "o_giveup" to "Abandon après (s)"
                 )
 
                 private val en = mapOf(
@@ -1555,17 +1663,17 @@ jobs:
                     "t_test" to "Open WildCraft: test in 8 seconds",
                     "t_open" to "Open WildCraft and use the floating ▶ button",
                     "t_norec" to "This command has no recorded taps",
-                    "sec_hunt" to "[10] AUTO HUNT",
-                    "hint_hunt" to "# the character walks by itself, turns when blocked and attacks the NPCs it sees (can also be switched on from the floating menu)",
-                    "mod_hunt" to "Auto hunt enabled",
-                    "set_stuck" to "Blocked detection: screen almost still below (1 to 20)",
-                    "set_turn" to "Change direction every (seconds, 0 = never)",
-                    "sec_vitals" to "[20] SURVIVAL",
-                    "hint_vitals" to "# small bosses: if MY health is low, my character moves. Big bosses: it circles around",
-                    "mod_surv" to "Survival enabled",
+                    "sec_hunt" to "[10] HUNT (find NPCs)",
+                    "hint_hunt" to "# to go looking for NPCs by itself",
+                    "mod_hunt" to "Enable hunting",
+                    "set_stuck" to "Turn if the screen stops moving (1 to 20)",
+                    "set_turn" to "Turn a little every (seconds, 0 = never)",
+                    "sec_vitals" to "[20] SURVIVAL (run when MY HP is low)",
+                    "hint_vitals" to "# so you don't die against a boss",
+                    "mod_surv" to "Enable survival",
                     "set_big" to "Big boss from (HP)",
-                    "set_low" to "Move when my HP drops below (%)",
-                    "set_resume" to "Resume when it climbs back to (%)",
+                    "set_low" to "Run when my HP drops below (%)",
+                    "set_resume" to "Go back to the fight when it climbs to (%)",
                     "set_flee" to "Escape direction",
                     "sec_cmds" to "[30] COMMANDS",
                     "hint_cmds" to "# tap sequences: started from the floating menu, or repeated automatically",
@@ -1580,19 +1688,19 @@ jobs:
                     "cmd_save" to "Save", "cmd_cancel" to "Cancel",
                     "cmd_edit" to "Edit", "cmd_rec" to "Taps", "cmd_test" to "Test", "cmd_del" to "Del.",
                     "cmd_steps" to "tap(s)", "cmd_norec" to "no tap recorded", "cmd_every" to "every",
-                    "sec_lang" to "[40] LANGUAGE", "sec_detect" to "[41] HP READING", "sec_boss" to "[42] BOSS FIGHT", "sec_ui" to "[43] DISPLAY",
+                    "sec_lang" to "[40] LANGUAGE", "sec_detect" to "[41] HP READING", "sec_boss" to "[41] RECOGNIZING A BOSS", "sec_ui" to "[43] DISPLAY",
                     "hint_detect" to "# the bot reads the target's HP number on screen (OCR)",
-                    "hint_boss" to "# behavior against big bosses",
-                    "set_tmode" to "How to recognize a boss",
-                    "tm0" to "Auto (by HP)", "tm1" to "All = NPC", "tm2" to "All = boss",
+                    "hint_boss" to "# the bot reads the target's HP number on screen",
+                    "set_tmode" to "How the bot recognizes a boss",
+                    "tm0" to "By its HP", "tm1" to "Never (all = NPC)", "tm2" to "Always (all = boss)",
                     "hints_sw" to "Show the grey comments",
                     "anim_sw" to "Animations",
-                    "set_hpboss" to "A boss has at least this HP (e.g. 10000)",
-                    "set_miss" to "Failed reads before the fight is over (1 ≈ 0.3 s)",
-                    "set_fixed" to "Fixed joystick (off = free)",
+                    "set_hpboss" to "A monster is a boss from this HP",
+                    "set_miss" to "Fight over after this many empty reads",
+                    "set_fixed" to "Fixed joystick",
                     "set_dir" to "Direction held around the big boss",
-                    "set_radius" to "Joystick amplitude",
-                    "set_atk" to "Tap attack during the boss",
+                    "set_radius" to "Joystick distance",
+                    "set_atk" to "Also tap the attack button",
                     "c_joy" to "Touch the CENTER of the movement joystick",
                     "c_btn" to "Touch the ATTACK button",
                     "c_z1" to "TARGET: touch the TOP-LEFT corner of the HP number zone",
@@ -1615,7 +1723,36 @@ jobs:
                     "o_cmds" to "// COMMANDS", "o_nocmd" to "(no command recorded)",
                     "o_yes" to "YES", "o_no" to "NO", "o_quit" to "[ STOP ]",
                     "o_noimg" to "no image received", "o_nonum" to "no number read", "o_accoff" to "ACCESSIBILITY OFF",
-                    "o_life" to "HP", "o_me" to "me", "o_npc" to "NPC", "o_hunt_run" to "HUNT", "o_cmd_run" to "COMMAND"
+                    "o_life" to "HP", "o_me" to "me", "o_npc" to "NPC", "o_hunt_run" to "HUNT", "o_cmd_run" to "COMMAND",
+                    "what_hunt" to "When no target is visible, the character walks straight and turns now and then to look for an NPC. As soon as an NPC shows up, it attacks it. If it is too far to be hit, the character walks toward it.",
+                    "set_hfwd" to "Direction to walk straight",
+                    "help_hfwd" to "Normally ↑: pushing the joystick up makes the character walk forward. If your character walks in circles, try another arrow.",
+                    "set_approach" to "Walk toward the target if it loses no HP after (seconds)",
+                    "help_approach" to "An NPC's health bar can appear while it is still too far away. After this delay with no damage, the character starts walking.",
+                    "set_giveup" to "Give up on the target after (seconds)",
+                    "help_giveup" to "If the NPC still loses no HP, the bot moves on to something else for a few seconds.",
+                    "help_turn" to "To explore instead of walking in a straight line forever.",
+                    "help_stuck" to "When the character is blocked by an obstacle, the screen stays almost still: the bot then turns. The bigger the number, the easier it thinks it is blocked.",
+                    "what_vitals" to "This is only for fights against a small boss: if your HP drops below the threshold, the character runs away, then the fight resumes when it climbs back. It is not meant for finding NPCs (that is what hunting is for). A small boss has HP between \"a monster is a boss from\" (SETTINGS) and \"big boss from\" (below).",
+                    "help_big" to "Above this number, the character circles around the boss. Below it, it is a small boss: survival applies.",
+                    "help_low" to "Example: 40 = the character runs when it has less than 40% HP left.",
+                    "help_resume" to "Must be higher than the run threshold, for example 70.",
+                    "help_flee" to "The direction the character runs in when its HP is low.",
+                    "help_tmode" to "\"By its HP\": above the number below, it is a boss. The other two choices force the answer, useful if a boss has the same HP as an NPC.",
+                    "help_hpboss" to "Example: 10000. A monster with 5000 HP is an NPC, one with 155000 is a boss. Can also be set in game from the floating menu.",
+                    "help_miss" to "The bot reads the HP about 3 times a second. If the fight stops too early, increase it (4 = about 1 second).",
+                    "sec_circle" to "[42] BIG BOSS: CIRCLE AROUND",
+                    "hint_circle" to "# while the pet attacks it",
+                    "what_circle" to "Against a big boss, the character circles around while the pet attacks, until its HP drops to 0.",
+                    "help_fixed" to "On: the bot holds one direction. Off: it rotates the joystick in a circle.",
+                    "help_dir" to "→ = to the right, ← = to the left. Try the one that makes your character circle the boss properly.",
+                    "help_radius" to "How far the finger slides on the joystick. Increase it if the character moves too slowly.",
+                    "help_atk" to "Off: only the pet attacks the boss.",
+                    "help_hints" to "Hides the small grey lines under the titles.",
+                    "help_anim" to "Character rain, pulsing buttons, transitions.",
+                    "o_fwd" to "Walk (°)",
+                    "o_approach" to "Approach after (s)",
+                    "o_giveup" to "Give up after (s)"
                 )
             }
             WCEOF
@@ -1667,6 +1804,7 @@ jobs:
                 private val RED = 0xFFFF4D4D.toInt()
                 private val SOFT = 0xFF9FE8B4.toInt()
                 private val FAINT = 0xFF4E7A5B.toInt()
+                private val HELP = 0xFF86BE96.toInt()
                 private val BG = 0xFF050A05.toInt()
                 private val PANEL = 0xFF0D1A0D.toInt()
                 private val REQ_CAPTURE = 3
@@ -1756,6 +1894,9 @@ jobs:
                     return tv
                 }
 
+                /** Explication d'un réglage, toujours visible. */
+                private fun help(parent: LinearLayout, key: String) { text(parent, L.t(key), HELP, 11f, 2) }
+
                 /** Petit texte gris, masqué si l'option "commentaires gris" est coupée. */
                 private fun note(parent: LinearLayout, t: String, top: Int) {
                     if (hintsOn()) text(parent, t, FAINT, 11f, top)
@@ -1781,7 +1922,7 @@ jobs:
                     return b
                 }
 
-                private fun switchRow(parent: LinearLayout, labelKey: String, key: String, def: Int) {
+                private fun switchRow(parent: LinearLayout, labelKey: String, key: String, def: Int, helpKey: String? = null) {
                     val row = LinearLayout(this)
                     row.orientation = LinearLayout.HORIZONTAL
                     row.gravity = Gravity.CENTER_VERTICAL
@@ -1797,10 +1938,11 @@ jobs:
                     row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     row.addView(sw)
                     parent.addView(row, lp(12))
+                    if (helpKey != null) help(parent, helpKey)
                 }
 
                 /** Interrupteur lié aux réglages de l'appli (pas du jeu) ; recharge l'onglet quand on le change. */
-                private fun appSwitchRow(parent: LinearLayout, labelKey: String, key: String) {
+                private fun appSwitchRow(parent: LinearLayout, labelKey: String, key: String, helpKey: String? = null) {
                     val row = LinearLayout(this)
                     row.orientation = LinearLayout.HORIZONTAL
                     row.gravity = Gravity.CENTER_VERTICAL
@@ -1819,9 +1961,10 @@ jobs:
                     row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     row.addView(sw)
                     parent.addView(row, lp(12))
+                    if (helpKey != null) help(parent, helpKey)
                 }
 
-                private fun numField(parent: LinearLayout, labelKey: String, key: String, def: Int) {
+                private fun numField(parent: LinearLayout, labelKey: String, key: String, def: Int, helpKey: String? = null) {
                     text(parent, L.t(labelKey), SOFT, 12f, 12)
                     val et = EditText(this)
                     et.setText(cfg().getInt(key, def).toString())
@@ -1839,6 +1982,7 @@ jobs:
                         override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
                     })
                     parent.addView(et, lp(4))
+                    if (helpKey != null) help(parent, helpKey)
                 }
 
                 /** Boutons de choix (un seul actif), rangés par lignes de perRow. */
@@ -2086,16 +2230,24 @@ jobs:
                     text(box, L.t("tab_modules"), GREEN, 22f, 0)
 
                     val sh = section(box, L.t("sec_hunt"), L.t("hint_hunt"))
+                    text(sh, L.t("what_hunt"), SOFT, 12f, 8)
                     switchRow(sh, "mod_hunt", "hunt", 0)
-                    numField(sh, "set_stuck", "huntStuck", 4)
-                    numField(sh, "set_turn", "huntTurn", 12)
+                    text(sh, L.t("set_hfwd"), SOFT, 12f, 14)
+                    help(sh, "help_hfwd")
+                    compass(sh, "huntFwd", 270)
+                    numField(sh, "set_approach", "huntApproach", 3, "help_approach")
+                    numField(sh, "set_giveup", "huntGiveUp", 15, "help_giveup")
+                    numField(sh, "set_turn", "huntTurn", 12, "help_turn")
+                    numField(sh, "set_stuck", "huntStuck", 4, "help_stuck")
 
                     val sv1 = section(box, L.t("sec_vitals"), L.t("hint_vitals"))
+                    text(sv1, L.t("what_vitals"), SOFT, 12f, 8)
                     switchRow(sv1, "mod_surv", "surv", 0)
-                    numField(sv1, "set_big", "hpBig", 100000)
-                    numField(sv1, "set_low", "selfLow", 40)
-                    numField(sv1, "set_resume", "selfResume", 70)
+                    numField(sv1, "set_big", "hpBig", 100000, "help_big")
+                    numField(sv1, "set_low", "selfLow", 40, "help_low")
+                    numField(sv1, "set_resume", "selfResume", 70, "help_resume")
                     text(sv1, L.t("set_flee"), SOFT, 12f, 14)
+                    help(sv1, "help_flee")
                     compass(sv1, "dirFlee", 180)
                     button(sv1, L.t("b_3c"), CYAN) { calibrate("self", -1) }
                     return sv
@@ -2237,19 +2389,23 @@ jobs:
                         showTab(3)
                     }
 
-                    val sd = section(box, L.t("sec_detect"), L.t("hint_detect"))
+                    val sd = section(box, L.t("sec_boss"), L.t("hint_boss"))
                     text(sd, L.t("set_tmode"), SOFT, 12f, 12)
+                    help(sd, "help_tmode")
                     choices(sd, listOf(L.t("tm0"), L.t("tm1"), L.t("tm2")), cfg().getInt("tmode", 0), 3) { i ->
                         cfg().edit().putInt("tmode", i).apply()
                     }
-                    numField(sd, "set_hpboss", "hpBoss", 10000)
-                    numField(sd, "set_miss", "bossMiss", 4)
+                    numField(sd, "set_hpboss", "hpBoss", 10000, "help_hpboss")
+                    numField(sd, "set_miss", "bossMiss", 4, "help_miss")
 
-                    val sb = section(box, L.t("sec_boss"), L.t("hint_boss"))
-                    switchRow(sb, "set_fixed", "fixed", 1)
+                    val sb = section(box, L.t("sec_circle"), L.t("hint_circle"))
+                    text(sb, L.t("what_circle"), SOFT, 12f, 8)
+                    switchRow(sb, "set_fixed", "fixed", 1, "help_fixed")
                     text(sb, L.t("set_dir"), SOFT, 12f, 14)
+                    help(sb, "help_dir")
                     compass(sb, "dir", 0)
                     val rv = text(sb, L.t("set_radius") + " : " + cfg().getInt("radius", 90), SOFT, 12f, 16)
+                    help(sb, "help_radius")
                     val seek = SeekBar(this)
                     seek.max = 280
                     seek.progress = cfg().getInt("radius", 90) - 20
@@ -2264,11 +2420,11 @@ jobs:
                         override fun onStopTrackingTouch(s: SeekBar?) {}
                     })
                     sb.addView(seek, lp(4))
-                    switchRow(sb, "set_atk", "atkBoss", 0)
+                    switchRow(sb, "set_atk", "atkBoss", 0, "help_atk")
 
                     val su = section(box, L.t("sec_ui"), "")
-                    appSwitchRow(su, "hints_sw", "hints")
-                    appSwitchRow(su, "anim_sw", "anim")
+                    appSwitchRow(su, "hints_sw", "hints", "help_hints")
+                    appSwitchRow(su, "anim_sw", "anim", "help_anim")
                     return sv
                 }
 
