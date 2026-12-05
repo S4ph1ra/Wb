@@ -173,6 +173,7 @@ jobs:
             import android.app.NotificationManager
             import android.app.Service
             import android.content.Intent
+            import android.content.res.ColorStateList
             import android.content.pm.ServiceInfo
             import android.graphics.Bitmap
             import android.graphics.Canvas
@@ -200,6 +201,7 @@ jobs:
             import android.widget.Button
             import android.widget.LinearLayout
             import android.widget.ScrollView
+            import android.widget.SeekBar
             import android.widget.TextView
             import com.google.android.gms.tasks.Tasks
             import com.google.mlkit.vision.common.InputImage
@@ -207,6 +209,7 @@ jobs:
             import com.google.mlkit.vision.text.TextRecognizer
             import com.google.mlkit.vision.text.latin.TextRecognizerOptions
             import org.json.JSONArray
+            import org.json.JSONObject
             import java.util.Random
             import kotlin.math.abs
             import kotlin.math.cos
@@ -241,6 +244,7 @@ jobs:
                 @Volatile private var running = false
                 @Volatile private var holding = false
                 @Volatile private var huntHold = false
+                @Volatile private var attacking = false
                 @Volatile private var gen = 0
                 @Volatile private var lastRef = 0L
                 private var loopThread: Thread? = null
@@ -257,6 +261,8 @@ jobs:
                 private var npcLastHp = -1L
                 private var npcLastDamage = 0L
                 private var ignoreUntil = 0L
+                private var approachUntil = 0L
+                private var attackThread: Thread? = null
                 private var w = 0
                 private var h = 0
                 private var recognizer: TextRecognizer? = null
@@ -483,6 +489,42 @@ jobs:
                     } catch (e: Exception) {}
                 }
 
+                private fun addMacro(): Int {
+                    val cfg = Store.cfg(this)
+                    val arr = try { JSONArray(cfg.getString("macros", "[]")) } catch (e: Exception) { JSONArray() }
+                    val o = JSONObject()
+                    o.put("n", "Cmd " + (arr.length() + 1))
+                    o.put("p", JSONArray())
+                    o.put("m", 0)
+                    o.put("s", 30)
+                    o.put("d", 800)
+                    o.put("h", 60)
+                    o.put("r", 1)
+                    o.put("e", 1)
+                    arr.put(o)
+                    cfg.edit().putString("macros", arr.toString()).apply()
+                    return arr.length() - 1
+                }
+
+                private fun deleteMacro(idx: Int) {
+                    try {
+                        val cfg = Store.cfg(this)
+                        val arr = JSONArray(cfg.getString("macros", "[]"))
+                        arr.remove(idx)
+                        cfg.edit().putString("macros", arr.toString()).apply()
+                        lastRun.clear()
+                    } catch (e: Exception) {}
+                }
+
+                /** Lance l'enregistrement des appuis d'une commande (un voile apparaît sur le jeu après 1,5 s). */
+                private fun startRecord(idx: Int) {
+                    val i = Intent(this, CalibService::class.java)
+                    i.putExtra("mode", "macro")
+                    i.putExtra("index", idx)
+                    i.putExtra("delay", 1500)
+                    startService(i)
+                }
+
                 private fun runMacro(m: Macro, g: Int, force: Boolean) {
                     val acc = BotAccessibility.instance ?: return
                     if (m.pts.isEmpty()) return
@@ -645,6 +687,32 @@ jobs:
                     statusTv?.text = L.t("o_set") + " " + v
                 }
 
+                private fun rateRow(): LinearLayout {
+                    val cfg = Store.cfg(this)
+                    val col = LinearLayout(this)
+                    col.orientation = LinearLayout.VERTICAL
+                    val tv = panelLabel("", SOFT)
+                    val sb = SeekBar(this)
+                    sb.max = 57
+                    fun show(r10: Int) { tv.text = L.t("o_rate") + " : " + String.format("%.1f", r10 / 10.0) + " /s" }
+                    val cur = cfg.getInt("petRate", 5).coerceIn(3, 60)
+                    sb.progress = cur - 3
+                    show(cur)
+                    sb.progressTintList = ColorStateList.valueOf(GREEN)
+                    sb.thumbTintList = ColorStateList.valueOf(GREEN)
+                    sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                            cfg.edit().putInt("petRate", p + 3).apply()
+                            show(p + 3)
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                    col.addView(tv)
+                    col.addView(sb, LinearLayout.LayoutParams(520, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    return col
+                }
+
                 private fun buildPanel(): View {
                     val yes = L.t("o_yes")
                     val no = L.t("o_no")
@@ -673,11 +741,20 @@ jobs:
                     // chasse
                     p.addView(panelLabel(L.t("o_hunt"), CYAN), topMargin(16))
                     p.addView(toggleRow(L.t("o_huntT"), "hunt", yes, no, 0), topMargin(6))
-                    p.addView(stepper(L.t("o_fwd"), "huntFwd", 270, 15, 0, 345, true), topMargin(6))
-                    p.addView(stepper(L.t("o_approach"), "huntApproach", 3, 1, 1, 60, false), topMargin(6))
-                    p.addView(stepper(L.t("o_giveup"), "huntGiveUp", 15, 1, 3, 120, false), topMargin(6))
                     p.addView(stepper(L.t("o_turn"), "huntTurn", 12, 2, 0, 120, false), topMargin(6))
+
+                    // approche : se rapprocher de la cible
+                    p.addView(panelLabel(L.t("o_approachS"), CYAN), topMargin(16))
+                    p.addView(toggleRow(L.t("o_approachT"), "approach", yes, no, 1), topMargin(6))
+                    p.addView(stepper(L.t("o_first"), "approachFirst", 2, 1, 0, 30, false), topMargin(6))
+                    p.addView(stepper(L.t("o_approach"), "huntApproach", 2, 1, 1, 60, false), topMargin(6))
+                    p.addView(stepper(L.t("o_giveup"), "huntGiveUp", 15, 1, 3, 120, false), topMargin(6))
+                    p.addView(stepper(L.t("o_fwd"), "huntFwd", 270, 15, 0, 345, true), topMargin(6))
                     p.addView(stepper(L.t("o_stuck"), "huntStuck", 4, 1, 1, 20, false), topMargin(6))
+
+                    // vitesse d'attaque de l'animal
+                    p.addView(panelLabel(L.t("o_attackS"), CYAN), topMargin(16))
+                    p.addView(rateRow(), topMargin(6))
 
                     // cibles : boss ou PNJ
                     p.addView(panelLabel(L.t("o_target"), CYAN), topMargin(16))
@@ -742,7 +819,31 @@ jobs:
                             row.addView(main)
                         }
                         p.addView(row, topMargin(6))
+
+                        val row2 = LinearLayout(this)
+                        row2.orientation = LinearLayout.HORIZONTAL
+                        val modeB = smallButton(L.t("o_mode") + " : " + L.t(if (m.mode == 1) "o_rep" else "o_man"))
+                        modeB.setOnClickListener { setMacroField(m.idx, "m", 1 - m.mode); rebuildPanel() }
+                        row2.addView(modeB)
+                        val recB = smallButton(L.t("o_rec"))
+                        recB.setOnClickListener { panelOv?.visibility = View.GONE; startRecord(m.idx) }
+                        val delB = smallButton("✕")
+                        delB.setTextColor(RED)
+                        delB.background = pill(RED, 0xEE050A05.toInt())
+                        delB.setOnClickListener { deleteMacro(m.idx); rebuildPanel() }
+                        val l2 = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        l2.leftMargin = 8
+                        row2.addView(recB, l2)
+                        row2.addView(delB, l2)
+                        p.addView(row2, topMargin(4))
                     }
+                    val addB = smallButton(L.t("o_addcmd"))
+                    addB.setOnClickListener {
+                        val idx = addMacro()
+                        panelOv?.visibility = View.GONE
+                        startRecord(idx)
+                    }
+                    p.addView(addB, topMargin(10))
 
                     val q = smallButton(L.t("o_quit"))
                     q.setTextColor(RED)
@@ -905,19 +1006,17 @@ jobs:
                 private fun px(key: String, def: Float, total: Int): Int = (Store.cfg(this).getFloat(key, def) * total / 100f).toInt()
 
                 private fun loop(g: Int) {
-                    var lastPet = 0L
                     var noImage = 0
                     meMax = 0L
                     refHist.clear()
                     targetSince = 0L
                     npcLastHp = -1L
                     ignoreUntil = 0L
+                    approachUntil = 0L
                     try {
                         while (active(g)) {
                             val cfg = Store.cfg(this)
                             val now = System.currentTimeMillis()
-                            val btnX = px("btnFX", 90f, w)
-                            val btnY = px("btnFY", 70f, h)
                             val bmp = grab()
                             if (bmp == null) {
                                 noImage++
@@ -928,17 +1027,20 @@ jobs:
                             noImage = 0
                             val hp = readZone(bmp, "hp")
                             val hunting = cfg.getInt("hunt", 0) == 1
+                            val approachOn = cfg.getInt("approach", 1) == 1
                             if (hp == null || hp.cur <= 0 || now < ignoreUntil) {
                                 // pas de cible (ou cible abandonnée) : on cherche, et on lance les commandes répétées
+                                stopAttack()
                                 if (hp == null || hp.cur <= 0) {
                                     refHist.clear()
                                     lastRef = 0L
                                     targetSince = 0L
                                     npcLastHp = -1L
+                                    approachUntil = 0L
                                 }
                                 runRepeating(g)
-                                if (hunting) {
-                                    huntStep(g, bmp, "")
+                                if (hunting || now < ignoreUntil) {
+                                    huntStep(g, bmp, "", true)
                                 } else {
                                     stopHunt()
                                     setLabel("■ " + L.t("o_nonum") + " (" + lastRaw.take(14) + ")")
@@ -959,6 +1061,7 @@ jobs:
                                 targetSince = now
                                 npcLastHp = hp.cur
                                 npcLastDamage = now
+                                approachUntil = if (approachOn) now + cfg.getInt("approachFirst", 2) * 1000L else 0L
                             } else if (hp.cur < npcLastHp) {
                                 npcLastDamage = now
                                 npcLastHp = hp.cur
@@ -981,27 +1084,35 @@ jobs:
                             val info = L.t("o_life") + " " + hp.cur + (if (hp.max != null) "/" + hp.max else "")
                             setLabel("■ " + info + " → " + kind + acc)
 
+                            if (now < approachUntil) {
+                                // la barre de vie apparaît souvent avant d'être assez près : on avance d'abord vers la cible
+                                stopAttack()
+                                huntStep(g, bmp, info, false)
+                                Thread.sleep(300)
+                                continue
+                            }
+
                             if (!isBoss) {
                                 val idle = now - npcLastDamage
-                                val approachAfter = cfg.getInt("huntApproach", 3) * 1000L
+                                val approachAfter = cfg.getInt("huntApproach", 2) * 1000L
                                 val giveUp = cfg.getInt("huntGiveUp", 15) * 1000L
-                                if (hunting && idle > giveUp) {
+                                if (approachOn && idle > giveUp) {
                                     // la cible ne perd toujours pas de vie : trop loin ou inatteignable, on passe à autre chose
+                                    stopAttack()
                                     ignoreUntil = now + 8000L
                                     targetSince = 0L
                                     forceTurn = true
-                                } else if (hunting && idle > approachAfter) {
-                                    // cible visible mais pas touchée : on avance vers elle
-                                    huntStep(g, bmp, info)
+                                } else if (approachOn && idle > approachAfter) {
+                                    // cible visible mais pas touchée : on avance encore vers elle
+                                    stopAttack()
+                                    huntStep(g, bmp, info, false)
                                 } else {
                                     stopHunt()
-                                    if (System.currentTimeMillis() - lastPet > 2000) {
-                                        BotAccessibility.instance?.tap(btnX, btnY)
-                                        lastPet = System.currentTimeMillis()
-                                    }
+                                    startAttack(g)
                                 }
                                 runRepeating(g)
                             } else {
+                                stopAttack()
                                 stopHunt()
                                 if (mid) {
                                     fightSmall(g)
@@ -1023,8 +1134,32 @@ jobs:
                             Thread.sleep(300)
                         }
                     } finally {
+                        stopAttack()
                         stopHunt()
                     }
+                }
+
+                // ------------------------------------------------------------ attaque de l'animal
+                /** L'animal attaque : un appui sur le bouton d'attaque toutes les 10/petRate dixièmes de seconde (réglable en direct). */
+                private fun startAttack(g: Int) {
+                    if (attacking && attackThread?.isAlive == true) return
+                    attacking = true
+                    val t = Thread {
+                        try {
+                            while (attacking && active(g)) {
+                                val gap = 10000L / maxOf(1, Store.cfg(this).getInt("petRate", 5))
+                                BotAccessibility.instance?.tap(px("btnFX", 90f, w), px("btnFY", 70f, h))
+                                Thread.sleep(gap)
+                            }
+                        } catch (e: Exception) {}
+                    }
+                    attackThread = t
+                    t.start()
+                }
+
+                private fun stopAttack() {
+                    attacking = false
+                    attackThread = null
                 }
 
                 // ------------------------------------------------------------ chasse automatique
@@ -1089,7 +1224,7 @@ jobs:
                  * Un pas de chasse : le perso avance TOUT DROIT (joystick vers l'avant), et ne tourne que par courts à-coups
                  * quand l'écran ne bouge plus (obstacle) ou de temps en temps. Tenir un seul angle ferait tourner en rond.
                  */
-                private fun huntStep(g: Int, bmp: Bitmap, info: String) {
+                private fun huntStep(g: Int, bmp: Bitmap, info: String, explore: Boolean) {
                     val cfg = Store.cfg(this)
                     val now = System.currentTimeMillis()
                     val fwd = cfg.getInt("huntFwd", 270)
@@ -1124,7 +1259,7 @@ jobs:
                             beginTurn(g, fwd, 900 + rnd.nextInt(900))
                         } else if (stuck) {
                             beginTurn(g, fwd, 700 + rnd.nextInt(1100))
-                        } else if (every > 0 && now >= huntNextTurn) {
+                        } else if (explore && every > 0 && now >= huntNextTurn) {
                             beginTurn(g, fwd, 300 + rnd.nextInt(900))
                         }
                     }
@@ -1138,8 +1273,6 @@ jobs:
                     val cfg = Store.cfg(this)
                     val jx = px("joyFX", 15f, w)
                     val jy = px("joyFY", 70f, h)
-                    val btnX = px("btnFX", 90f, w)
-                    val btnY = px("btnFY", 70f, h)
                     val r = cfg.getInt("radius", 90)
                     val rad = Math.toRadians(cfg.getInt("dirFlee", 180).toDouble())
                     val tx = jx + (r * cos(rad)).toInt()
@@ -1151,12 +1284,12 @@ jobs:
                     var fleeThread: Thread? = null
                     var missing = 0
                     var dead = 0
-                    var lastPet = 0L
 
                     fun startFlee() {
                         if (fleeing) return
                         fleeing = true
                         holding = true
+                        stopAttack()
                         val t = Thread {
                             try {
                                 BotAccessibility.instance?.holdDirection(jx, jy, tx, ty, 0, 0, false) { holding && active(g) }
@@ -1173,8 +1306,10 @@ jobs:
                         BotAccessibility.instance?.tap(jx, jy)
                         try { fleeThread?.join(3000) } catch (e: Exception) {}
                         fleeThread = null
+                        startAttack(g)
                     }
 
+                    startAttack(g)
                     while (active(g) && missing < maxMiss) {
                         val bmp = grab()
                         if (bmp != null) {
@@ -1197,13 +1332,10 @@ jobs:
                             val mv = if (me != null) me.toString() else "?"
                             setLabel("■ MID " + L.t("o_life") + " " + tv + " | " + L.t("o_me") + " " + mv + "%" + (if (fleeing) " ▶▶" else ""))
                         }
-                        if (!fleeing && System.currentTimeMillis() - lastPet > 2000) {
-                            BotAccessibility.instance?.tap(btnX, btnY)
-                            lastPet = System.currentTimeMillis()
-                        }
                         Thread.sleep(300)
                     }
                     stopFlee()
+                    stopAttack()
                     refHist.clear()
                 }
 
@@ -1325,7 +1457,8 @@ jobs:
                         else -> { steps = listOf(L.t("c_joy"), L.t("c_btn")); keys = listOf("joy", "btn"); done = L.t("c_done_btn") }
                     }
                     step = 0
-                    handler.postDelayed({ show() }, 12000)
+                    val startDelay = intent?.getIntExtra("delay", 12000) ?: 12000
+                    handler.postDelayed({ show() }, startDelay.toLong())
                     return START_NOT_STICKY
                 }
 
@@ -1608,11 +1741,11 @@ jobs:
                     "o_yes" to "OUI", "o_no" to "NON", "o_quit" to "[ ARRÊTER ]",
                     "o_noimg" to "pas d'image reçue", "o_nonum" to "aucun nombre lu", "o_accoff" to "ACCESSIBILITÉ OFF",
                     "o_life" to "vie", "o_me" to "moi", "o_npc" to "PNJ", "o_hunt_run" to "CHASSE", "o_cmd_run" to "COMMANDE",
-                    "what_hunt" to "Quand aucune cible n'est visible, le perso marche tout droit et tourne de temps en temps pour chercher un PNJ. Dès qu'un PNJ apparaît, il l'attaque. S'il est trop loin pour être touché, le perso avance vers lui.",
+                    "what_hunt" to "Quand aucune cible n'est visible, le perso marche tout droit et tourne de temps en temps pour chercher un PNJ. Dès qu'un PNJ apparaît, le module « Se rapprocher » le rapproche de lui.",
                     "set_hfwd" to "Direction pour avancer tout droit",
                     "help_hfwd" to "Normalement ↑ : le joystick poussé vers le haut fait avancer le perso. Si votre perso tourne en rond, essayez une autre flèche.",
-                    "set_approach" to "Avancer vers la cible si elle ne perd pas de vie après (secondes)",
-                    "help_approach" to "Une barre de vie de PNJ peut apparaître alors qu'il est encore trop loin. Après ce délai sans dégâts, le perso se met à avancer.",
+                    "set_approach" to "Puis avancer encore si elle ne perd pas de vie après (secondes)",
+                    "help_approach" to "Après ce délai sans dégâts, le perso se remet à avancer vers la cible, jusqu'à ce qu'elle perde de la vie.",
                     "set_giveup" to "Abandonner la cible après (secondes)",
                     "help_giveup" to "Si le PNJ ne perd toujours pas de vie, le bot passe à autre chose pendant quelques secondes.",
                     "help_turn" to "Pour explorer au lieu de marcher en ligne droite sans fin.",
@@ -1636,7 +1769,27 @@ jobs:
                     "help_anim" to "Pluie de caractères, boutons qui pulsent, transitions.",
                     "o_fwd" to "Avancer (°)",
                     "o_approach" to "Approche après (s)",
-                    "o_giveup" to "Abandon après (s)"
+                    "o_giveup" to "Abandon après (s)",
+                    "sec_approach" to "[11] SE RAPPROCHER DE LA CIBLE",
+                    "hint_approach" to "# la barre de vie apparaît souvent avant d'être assez près",
+                    "what_approach" to "Une barre de vie apparaît souvent avant que le perso soit assez près pour toucher. Le perso avance alors vers la cible : d'abord un peu dès qu'elle apparaît, puis encore tant qu'elle ne perd pas de vie. Ça marche aussi pour les boss.",
+                    "mod_approach" to "Activer le rapprochement",
+                    "set_afirst" to "Avancer dès que la cible apparaît pendant (secondes)",
+                    "help_afirst" to "0 = ne pas avancer au début. Essayez 2 ou 3, plus si la barre apparaît très tôt.",
+                    "sec_attack" to "[12] VITESSE D'ATTAQUE",
+                    "hint_attack" to "# à régler avec le curseur",
+                    "what_attack" to "Vitesse à laquelle l'animal reçoit l'ordre d'attaquer quand une cible est visible (PNJ et petit boss). Se règle aussi en jeu depuis le menu flottant.",
+                    "set_rate" to "Vitesse d'attaque",
+                    "o_approachS" to "// SE RAPPROCHER",
+                    "o_approachT" to "Rapprochement",
+                    "o_first" to "Avancer au début (s)",
+                    "o_attackS" to "// ATTAQUE",
+                    "o_rate" to "Vitesse d'attaque",
+                    "o_addcmd" to "▸ + Nouvelle commande",
+                    "o_mode" to "Mode",
+                    "o_man" to "Manuelle",
+                    "o_rep" to "Répétée",
+                    "o_rec" to "⟲ Appuis"
                 )
 
                 private val en = mapOf(
@@ -1724,11 +1877,11 @@ jobs:
                     "o_yes" to "YES", "o_no" to "NO", "o_quit" to "[ STOP ]",
                     "o_noimg" to "no image received", "o_nonum" to "no number read", "o_accoff" to "ACCESSIBILITY OFF",
                     "o_life" to "HP", "o_me" to "me", "o_npc" to "NPC", "o_hunt_run" to "HUNT", "o_cmd_run" to "COMMAND",
-                    "what_hunt" to "When no target is visible, the character walks straight and turns now and then to look for an NPC. As soon as an NPC shows up, it attacks it. If it is too far to be hit, the character walks toward it.",
+                    "what_hunt" to "When no target is visible, the character walks straight and turns now and then to look for an NPC. As soon as an NPC shows up, the \"Get closer\" module brings it closer.",
                     "set_hfwd" to "Direction to walk straight",
                     "help_hfwd" to "Normally ↑: pushing the joystick up makes the character walk forward. If your character walks in circles, try another arrow.",
-                    "set_approach" to "Walk toward the target if it loses no HP after (seconds)",
-                    "help_approach" to "An NPC's health bar can appear while it is still too far away. After this delay with no damage, the character starts walking.",
+                    "set_approach" to "Then keep walking if it loses no HP after (seconds)",
+                    "help_approach" to "After this delay with no damage, the character starts walking toward the target again, until it loses HP.",
                     "set_giveup" to "Give up on the target after (seconds)",
                     "help_giveup" to "If the NPC still loses no HP, the bot moves on to something else for a few seconds.",
                     "help_turn" to "To explore instead of walking in a straight line forever.",
@@ -1752,7 +1905,27 @@ jobs:
                     "help_anim" to "Character rain, pulsing buttons, transitions.",
                     "o_fwd" to "Walk (°)",
                     "o_approach" to "Approach after (s)",
-                    "o_giveup" to "Give up after (s)"
+                    "o_giveup" to "Give up after (s)",
+                    "sec_approach" to "[11] GET CLOSER TO THE TARGET",
+                    "hint_approach" to "# the health bar often shows up before you are close enough",
+                    "what_approach" to "A health bar often appears before the character is close enough to hit. The character then walks toward the target: a bit as soon as it appears, then more as long as it loses no HP. It works for bosses too.",
+                    "mod_approach" to "Enable getting closer",
+                    "set_afirst" to "Walk as soon as the target appears for (seconds)",
+                    "help_afirst" to "0 = do not walk at first. Try 2 or 3, more if the bar shows up very early.",
+                    "sec_attack" to "[12] ATTACK SPEED",
+                    "hint_attack" to "# set with the slider",
+                    "what_attack" to "How fast the pet is ordered to attack when a target is visible (NPCs and small bosses). Can also be set in game from the floating menu.",
+                    "set_rate" to "Attack speed",
+                    "o_approachS" to "// GET CLOSER",
+                    "o_approachT" to "Get closer",
+                    "o_first" to "Walk at start (s)",
+                    "o_attackS" to "// ATTACK",
+                    "o_rate" to "Attack speed",
+                    "o_addcmd" to "▸ + New command",
+                    "o_mode" to "Mode",
+                    "o_man" to "Manual",
+                    "o_rep" to "Repeated",
+                    "o_rec" to "⟲ Taps"
                 )
             }
             WCEOF
@@ -2232,13 +2405,37 @@ jobs:
                     val sh = section(box, L.t("sec_hunt"), L.t("hint_hunt"))
                     text(sh, L.t("what_hunt"), SOFT, 12f, 8)
                     switchRow(sh, "mod_hunt", "hunt", 0)
-                    text(sh, L.t("set_hfwd"), SOFT, 12f, 14)
-                    help(sh, "help_hfwd")
-                    compass(sh, "huntFwd", 270)
-                    numField(sh, "set_approach", "huntApproach", 3, "help_approach")
-                    numField(sh, "set_giveup", "huntGiveUp", 15, "help_giveup")
                     numField(sh, "set_turn", "huntTurn", 12, "help_turn")
-                    numField(sh, "set_stuck", "huntStuck", 4, "help_stuck")
+
+                    val sa = section(box, L.t("sec_approach"), L.t("hint_approach"))
+                    text(sa, L.t("what_approach"), SOFT, 12f, 8)
+                    switchRow(sa, "mod_approach", "approach", 1)
+                    numField(sa, "set_afirst", "approachFirst", 2, "help_afirst")
+                    numField(sa, "set_approach", "huntApproach", 2, "help_approach")
+                    numField(sa, "set_giveup", "huntGiveUp", 15, "help_giveup")
+                    text(sa, L.t("set_hfwd"), SOFT, 12f, 14)
+                    help(sa, "help_hfwd")
+                    compass(sa, "huntFwd", 270)
+                    numField(sa, "set_stuck", "huntStuck", 4, "help_stuck")
+
+                    val sk = section(box, L.t("sec_attack"), L.t("hint_attack"))
+                    text(sk, L.t("what_attack"), SOFT, 12f, 8)
+                    val rate0 = cfg().getInt("petRate", 5).coerceIn(3, 60)
+                    val rv = text(sk, L.t("set_rate") + " : " + String.format("%.1f", rate0 / 10.0) + " /s", SOFT, 13f, 14)
+                    val seek = SeekBar(this)
+                    seek.max = 57
+                    seek.progress = rate0 - 3
+                    seek.progressTintList = ColorStateList.valueOf(GREEN)
+                    seek.thumbTintList = ColorStateList.valueOf(GREEN)
+                    seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                            cfg().edit().putInt("petRate", p + 3).apply()
+                            rv.text = L.t("set_rate") + " : " + String.format("%.1f", (p + 3) / 10.0) + " /s"
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                    sk.addView(seek, lp(6))
 
                     val sv1 = section(box, L.t("sec_vitals"), L.t("hint_vitals"))
                     text(sv1, L.t("what_vitals"), SOFT, 12f, 8)
